@@ -219,6 +219,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
   useEffect(() => registerSnapshotProvider('personnel', () => personnelSnapshotRef.current), []);
 
   const [showImportModal, setShowImportModal] = useState(false);
+  const [isDraggingImportFile, setIsDraggingImportFile] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [importPlan, setImportPlan] = useState<ImportPreviewItem[] | null>(null);
   const [importFileName, setImportFileName] = useState('');
@@ -415,9 +416,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
     }
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const processImportFile = async (file: File) => {
     setImportFileName(file.name);
 
     try {
@@ -446,6 +445,12 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await processImportFile(file);
   };
 
   const handleAnalyzePasted = () => {
@@ -950,6 +955,26 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
             exit={{ opacity: 0 }}
             transition={TRANSITION_MICRO}
             className="fixed inset-0 z-50 flex items-center justify-center bg-[#050706]/80 p-4"
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+              if (!isDraggingImportFile) setIsDraggingImportFile(true);
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget === e.target) {
+                setIsDraggingImportFile(false);
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingImportFile(false);
+              const file = e.dataTransfer?.files?.[0];
+              if (file) {
+                void processImportFile(file);
+              }
+            }}
             role="dialog"
             aria-modal="true"
           >
@@ -990,11 +1015,17 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                       <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
-                        className="w-full border border-dashed border-[#63512C] hover:border-[#C8A45D] bg-[#0D1210] hover:bg-[#161D1A] rounded-xl p-6 flex flex-col items-center justify-center gap-2 text-center transition-colors cursor-pointer"
+                        className={`w-full border border-dashed rounded-xl p-6 flex flex-col items-center justify-center gap-2 text-center transition-colors cursor-pointer ${
+                          isDraggingImportFile
+                            ? 'border-[#C8A45D] bg-[#272013]'
+                            : 'border-[#63512C] hover:border-[#C8A45D] bg-[#0D1210] hover:bg-[#161D1A]'
+                        }`}
                       >
                         <Upload className="w-6 h-6 text-[#DFBE78]" />
                         <span className="text-sm font-semibold text-[#F1F5F3]">
-                          Selecionar arquivo Excel (.xlsx / .xls) ou CSV
+                          {isDraggingImportFile
+                            ? 'Solte o arquivo Excel / CSV aqui'
+                            : 'Clique ou arraste arquivo Excel (.xlsx / .xls) ou CSV'}
                         </span>
                         <span className="text-xs text-[#A4B3AB]">
                           Colunas reconhecidas: Graduação, Nome Completo, Nome de Guerra, Companhia

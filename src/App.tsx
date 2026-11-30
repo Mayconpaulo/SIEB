@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { signOut } from 'firebase/auth';
+import { FileUp } from 'lucide-react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import { AdminAuthModal } from './components/AdminAuthModal';
 import { AdminDashboard } from './components/AdminDashboard';
@@ -132,6 +133,9 @@ export default function App() {
   );
   const [showAdminModal, setShowAdminModal] = useState(false);
   const [showViewerGuesImport, setShowViewerGuesImport] = useState(false);
+  const [droppedGuesFile, setDroppedGuesFile] = useState<File | null>(null);
+  const [isGlobalFileDrag, setIsGlobalFileDrag] = useState(false);
+  const globalDragDepthRef = useRef(0);
   const adminTokenRef = useRef<string | null>(null);
   adminTokenRef.current = adminToken;
 
@@ -270,6 +274,79 @@ export default function App() {
     };
     window.addEventListener('beforeunload', handleUnload);
     return () => window.removeEventListener('beforeunload', handleUnload);
+  }, []);
+
+  // Global drag-and-drop protection: never let the browser open a dragged file in a new tab,
+  // and allow authenticated admins to drop a GUEs PDF/DOCX directly anywhere on the page.
+  useEffect(() => {
+    const hasDraggedFiles = (e: DragEvent): boolean =>
+      Array.from(e.dataTransfer?.types ?? []).includes('Files');
+
+    const handleWindowDragEnter = (e: DragEvent) => {
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      globalDragDepthRef.current += 1;
+      if (adminTokenRef.current && !document.querySelector('[role="dialog"]')) {
+        setIsGlobalFileDrag(true);
+      }
+    };
+
+    const handleWindowDragOver = (e: DragEvent) => {
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = adminTokenRef.current ? 'copy' : 'none';
+      }
+      if (adminTokenRef.current && !document.querySelector('[role="dialog"]')) {
+        setIsGlobalFileDrag(true);
+      }
+    };
+
+    const handleWindowDragLeave = (e: DragEvent) => {
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      globalDragDepthRef.current = Math.max(0, globalDragDepthRef.current - 1);
+      if (globalDragDepthRef.current === 0) {
+        setIsGlobalFileDrag(false);
+      }
+    };
+
+    const handleWindowDrop = (e: DragEvent) => {
+      e.preventDefault();
+      globalDragDepthRef.current = 0;
+      setIsGlobalFileDrag(false);
+
+      // If a modal dialog is already open (e.g., GuesImportModal or Efetivo Excel import), let it handle the drop
+      if (document.querySelector('[role="dialog"]')) {
+        return;
+      }
+
+      const file = e.dataTransfer?.files?.[0];
+      if (!file || !adminTokenRef.current) return;
+
+      const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+      if (['pdf', 'docx', 'txt'].includes(ext)) {
+        setDroppedGuesFile(file);
+        if (appStateRef.current.activeView !== 'admin') {
+          setShowViewerGuesImport(true);
+        }
+      }
+    };
+
+    window.addEventListener('dragenter', handleWindowDragEnter);
+    window.addEventListener('dragover', handleWindowDragOver);
+    window.addEventListener('dragleave', handleWindowDragLeave);
+    window.addEventListener('drop', handleWindowDrop);
+    return () => {
+      window.removeEventListener('dragenter', handleWindowDragEnter);
+      window.removeEventListener('dragover', handleWindowDragOver);
+      window.removeEventListener('dragleave', handleWindowDragLeave);
+      window.removeEventListener('drop', handleWindowDrop);
+    };
+  }, []);
+
+  const handleConsumeDroppedGuesFile = useCallback(() => {
+    setDroppedGuesFile(null);
   }, []);
 
   // Navigating between tabs preserves the active admin session (only exits on explicit "Sair" or closing the page)
@@ -447,6 +524,8 @@ export default function App() {
                     calendarDays={calendarDays}
                     auditLogs={auditLogs}
                     todayIso={todayIso}
+                    droppedGuesFile={droppedGuesFile}
+                    onConsumeDroppedGuesFile={handleConsumeDroppedGuesFile}
                     onSessionExpired={() => {
                       void terminateAdminSession();
                       setActiveView('home');
@@ -499,6 +578,8 @@ export default function App() {
               schedules={schedules}
               entriesBySchedule={entriesBySchedule}
               personnel={personnel}
+              initialFile={activeView !== 'admin' ? droppedGuesFile : null}
+              onConsumeInitialFile={handleConsumeDroppedGuesFile}
               onImported={({ year, month0 }) => {
                 const firstOfImportedMonth = `${year}-${String(month0 + 1).padStart(2, '0')}-01`;
                 setFocusedDate(firstOfImportedMonth);
@@ -507,6 +588,22 @@ export default function App() {
                 // Errors are surfaced inside GuesImportModal
               }}
             />
+          )}
+
+          {isGlobalFileDrag && isAdminSessionActive && (
+            <div className="fixed inset-0 z-50 pointer-events-none bg-[#050706]/85 p-6 flex items-center justify-center">
+              <div className="w-full max-w-md rounded-2xl border-2 border-dashed border-[#C8A45D] bg-[#111614] px-8 py-10 text-center space-y-3 shadow-2xl">
+                <div className="w-14 h-14 mx-auto rounded-xl bg-[#272013] border border-[#63512C] flex items-center justify-center">
+                  <FileUp className="w-7 h-7 text-[#DFBE78]" />
+                </div>
+                <div className="font-display text-lg font-semibold text-[#F1F5F3]">
+                  Solte o arquivo da Escala GUEs aqui
+                </div>
+                <p className="text-xs text-[#A4B3AB] leading-relaxed">
+                  Aceita PDF (.pdf), Word (.docx) ou texto (.txt). Os dias do 1º BI Mec serão identificados automaticamente.
+                </p>
+              </div>
+            </div>
           )}
 
           <OfflineIndicator />

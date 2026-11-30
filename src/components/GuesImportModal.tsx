@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
@@ -47,6 +47,8 @@ interface GuesImportModalProps {
   schedules: ScheduleModel[];
   entriesBySchedule: Record<string, ScheduleEntry[]>;
   personnel: PersonnelProfile[];
+  initialFile?: File | null;
+  onConsumeInitialFile?: () => void;
   onImported: (info: {
     year: number;
     month0: number;
@@ -66,10 +68,15 @@ export const GuesImportModal: React.FC<GuesImportModalProps> = ({
   schedules,
   entriesBySchedule,
   personnel,
+  initialFile = null,
+  onConsumeInitialFile,
   onImported,
   onActionError,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const processingRef = useRef(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [parsing, setParsing] = useState(false);
   const [applying, setApplying] = useState(false);
   const [creatingKey, setCreatingKey] = useState<string | null>(null);
@@ -124,37 +131,135 @@ export const GuesImportModal: React.FC<GuesImportModalProps> = ({
     onClose();
   };
 
+  const processSelectedFile = useCallback(
+    async (file: File) => {
+      if (processingRef.current || parsing || applying) return;
+      const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+      if (!['pdf', 'docx', 'txt'].includes(ext)) {
+        setErrorText(
+          'Formato não suportado. Envie ou arraste um arquivo PDF (.pdf), Word (.docx) ou texto (.txt) da Escala GUEs.'
+        );
+        return;
+      }
+
+      processingRef.current = true;
+      setErrorText('');
+      setParsing(true);
+      setProgressText(`Analisando "${file.name}"...`);
+
+      try {
+        const doc = await parseGuesScheduleFile(file, personnel);
+        if (doc.services.length === 0) {
+          setErrorText(
+            'Nenhuma tabela de escala no padrão GUEs foi reconhecida neste arquivo. Verifique se o arquivo é o PDF/DOCX da Previsão da Escala de Serviço.'
+          );
+          setParsedDoc(null);
+        } else {
+          setParsedDoc(doc);
+          setSelectedYear(doc.year);
+          setSelectedMonth0(doc.month0);
+          setExcludedKeys(new Set());
+          setExpandedDayEditorKey(null);
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível ler o arquivo selecionado.';
+        setErrorText(`Erro ao processar arquivo: ${msg}`);
+        setParsedDoc(null);
+      } finally {
+        processingRef.current = false;
+        setParsing(false);
+        setProgressText('');
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      }
+    },
+    [parsing, applying, personnel]
+  );
+
+  // Process a file dropped directly onto the page before opening the modal
+  useEffect(() => {
+    if (isOpen && initialFile) {
+      const fileToLoad = initialFile;
+      onConsumeInitialFile?.();
+      void processSelectedFile(fileToLoad);
+    }
+  }, [isOpen, initialFile, onConsumeInitialFile, processSelectedFile]);
+
+  // Prevent browser default navigation/new-tab opening whenever a file is dragged while modal is open
+  useEffect(() => {
+    if (!isOpen) {
+      dragDepthRef.current = 0;
+      setIsDraggingFile(false);
+      return;
+    }
+    const handleWindowDragOver = (e: DragEvent) => {
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy';
+      }
+    };
+    const handleWindowDrop = (e: DragEvent) => {
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDraggingFile(false);
+      const droppedFile = e.dataTransfer?.files?.[0];
+      if (droppedFile) {
+        void processSelectedFile(droppedFile);
+      }
+    };
+    window.addEventListener('dragover', handleWindowDragOver);
+    window.addEventListener('drop', handleWindowDrop);
+    return () => {
+      window.removeEventListener('dragover', handleWindowDragOver);
+      window.removeEventListener('drop', handleWindowDrop);
+    };
+  }, [isOpen, processSelectedFile]);
+
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setErrorText('');
-    setParsing(true);
-    setProgressText(`Analisando "${file.name}"...`);
+    await processSelectedFile(file);
+  };
 
-    try {
-      const doc = await parseGuesScheduleFile(file, personnel);
-      if (doc.services.length === 0) {
-        setErrorText(
-          'Nenhuma tabela de escala no padrão GUEs foi reconhecida neste arquivo. Verifique se o arquivo é o PDF/DOCX da Previsão da Escala de Serviço.'
-        );
-        setParsedDoc(null);
-      } else {
-        setParsedDoc(doc);
-        setSelectedYear(doc.year);
-        setSelectedMonth0(doc.month0);
-        setExcludedKeys(new Set());
-      }
-    } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível ler o arquivo selecionado.';
-      setErrorText(`Erro ao processar arquivo: ${msg}`);
-      setParsedDoc(null);
-    } finally {
-      setParsing(false);
-      setProgressText('');
-      if (fileInputRef.current) fileInputRef.current.value = '';
+  const handleModalDragEnter = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    if (e.dataTransfer?.types?.includes('Files')) {
+      setIsDraggingFile(true);
+    }
+  };
+
+  const handleModalDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
+    }
+    if (!isDraggingFile && e.dataTransfer?.types?.includes('Files')) {
+      setIsDraggingFile(true);
+    }
+  };
+
+  const handleModalDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFile(false);
+    }
+  };
+
+  const handleModalDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDraggingFile(false);
+    const droppedFile = e.dataTransfer?.files?.[0];
+    if (droppedFile) {
+      void processSelectedFile(droppedFile);
     }
   };
 
@@ -463,6 +568,10 @@ export const GuesImportModal: React.FC<GuesImportModalProps> = ({
           aria-modal="true"
           aria-labelledby="gues-import-title"
           onClick={handleClose}
+          onDragEnter={handleModalDragEnter}
+          onDragOver={handleModalDragOver}
+          onDragLeave={handleModalDragLeave}
+          onDrop={handleModalDrop}
         >
           <motion.div
             initial={{ opacity: 0, scale: 0.98, y: 6 }}
@@ -470,8 +579,21 @@ export const GuesImportModal: React.FC<GuesImportModalProps> = ({
             exit={{ opacity: 0, scale: 0.98, y: 4 }}
             transition={SPRING_MODAL}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-4xl btl-modal overflow-hidden max-h-[90vh] flex flex-col"
+            className={`relative w-full max-w-4xl btl-modal overflow-hidden max-h-[90vh] flex flex-col transition-colors ${
+              isDraggingFile ? 'ring-2 ring-[#C8A45D]' : ''
+            }`}
           >
+            {isDraggingFile && (
+              <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-[#0A0D0C]/92 border-2 border-dashed border-[#C8A45D] rounded-xl p-6 text-center">
+                <Upload className="w-10 h-10 text-[#DFBE78]" />
+                <div className="font-display text-lg font-semibold text-[#F1F5F3]">
+                  Solte o arquivo da Escala GUEs aqui
+                </div>
+                <p className="text-xs text-[#A4B3AB]">
+                  Suporta arquivos PDF (.pdf), Word (.docx) ou texto (.txt)
+                </p>
+              </div>
+            )}
             {/* Header */}
             <div className="px-5 sm:px-6 py-4 bg-[#161D1A] border-b border-[#1F2924] flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
@@ -523,17 +645,23 @@ export const GuesImportModal: React.FC<GuesImportModalProps> = ({
                     type="button"
                     disabled={parsing}
                     onClick={() => fileInputRef.current?.click()}
-                    className="w-full border border-dashed border-[#63512C] hover:border-[#C8A45D] bg-[#0D1210] hover:bg-[#161D1A] rounded-xl p-8 sm:p-10 flex flex-col items-center justify-center gap-3 text-center transition-colors cursor-pointer disabled:opacity-60"
+                    className={`w-full border-2 border-dashed rounded-xl p-8 sm:p-10 flex flex-col items-center justify-center gap-3 text-center transition-colors cursor-pointer disabled:opacity-60 ${
+                      isDraggingFile
+                        ? 'border-[#C8A45D] bg-[#13281E]'
+                        : 'border-[#63512C] hover:border-[#C8A45D] bg-[#0D1210] hover:bg-[#161D1A]'
+                    }`}
                   >
                     <Upload className="w-8 h-8 text-[#DFBE78]" />
                     <div className="space-y-1">
                       <div className="text-sm sm:text-base font-semibold text-[#F1F5F3]">
                         {parsing
                           ? progressText || 'Lendo documento...'
-                          : 'Selecionar arquivo da Escala GUEs (.pdf ou .docx)'}
+                          : isDraggingFile
+                          ? 'Solte o arquivo aqui para iniciar a leitura'
+                          : 'Arraste o arquivo da Escala GUEs aqui ou clique para selecionar (.pdf ou .docx)'}
                       </div>
                       <p className="text-xs text-[#A4B3AB] max-w-lg mx-auto leading-relaxed">
-                        Envie o arquivo mensal no padrão <strong>PREVISÃO DA ESCALA DE SERVIÇO / REFORÇO</strong> (GUEs / 9ª Bda Inf Mtz). O sistema identifica automaticamente todos os dias do <strong>1º BI Mec (Es)</strong>.
+                        Envie ou arraste o arquivo mensal no padrão <strong>PREVISÃO DA ESCALA DE SERVIÇO / REFORÇO</strong> (GUEs / 9ª Bda Inf Mtz). O sistema identifica automaticamente todos os dias do <strong>1º BI Mec (Es)</strong>.
                       </p>
                     </div>
                   </button>

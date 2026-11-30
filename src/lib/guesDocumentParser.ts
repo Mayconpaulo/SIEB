@@ -153,19 +153,26 @@ function isKnownOtherOm(text: string): boolean {
   return (
     /(?:^|[^0-9])(?:2|57|11|12|32)\s*[º°O]?\s*B\.?\s*I\.?\s*MTZ/.test(norm) ||
     /(?:^|[^0-9])15\s*[º°O]?\s*R\.?\s*C\.?\s*MEC/.test(norm) ||
-    /(?:^|[^0-9])31\s*[º°O]?\s*G\.?\s*A\.?\s*C/.test(norm) ||
-    /(?:^|[^0-9])25\s*[º°O]?\s*B\.?\s*LOG/.test(norm) ||
+    /(?:^|[^0-9])(?:31|21|11|8)\s*[º°O]?\s*G\.?\s*A\.?\s*C/.test(norm) ||
+    /(?:^|[^0-9])(?:25|21)\s*[º°O]?\s*B\.?\s*LOG/.test(norm) ||
     /(?:^|[^0-9])1\s*[º°O]?\s*B\.?\s*P\.?\s*E\b/.test(norm) ||
     /(?:^|[^0-9])1\s*[º°O]?\s*B\.?\s*G\b/.test(norm) ||
-    /\bB\s*ES\s*COM\b/.test(norm) ||
+    /(?:^|[^0-9])1\s*[º°O]?\s*B\.?\s*E\.?\s*CMB\b/.test(norm) ||
+    /(?:^|[^0-9])1\s*[º°O]?\s*B\.?\s*ENG\b|\bB\s*ES\s*ENG\b/.test(norm) ||
+    /(?:^|[^0-9])9\s*[ªA]?\s*CIA\s*E\.?\s*CMB\b|\bCIA\s*E\.?\s*CMB\b/.test(norm) ||
+    /(?:^|[^0-9])9\s*[º°O]?\s*B\.?\s*COM\b|\bB\s*ES\s*COM\b/.test(norm) ||
+    /(?:^|[^0-9])1\s*[º°O]?\s*G\.?\s*A\.?\s*A\.?\s*AE\b/.test(norm) ||
+    /(?:^|[^0-9])[12]\s*[º°O]?\s*R\.?\s*C\.?\s*G\b/.test(norm) ||
+    /(?:^|[^0-9])1\s*[º°O]?\s*D\.?\s*SUP\b/.test(norm) ||
+    /\bB\s*ADM\s*AP\b|\bBTL\s*DQBRN\b/.test(norm) ||
     /\bB\s*MNT\b|\bPQ\s*R\s*MNT\b/.test(norm) ||
-    /\bCMDO\s*GUES\b/.test(norm) ||
+    /\bCMDO\s*GUES\b|\bCMDO\s*9\s*[ªA]?\s*BDA\b/.test(norm) ||
     /\bCMDO\s*\/\s*CIA\s*C\b/.test(norm) ||
     /\bCIA\s*C\b/.test(norm) ||
     /\bCIA\s*CMDO\b/.test(norm) ||
     /\bBIA\s*C\b/.test(norm) ||
     /(?:^|[^0-9])9\s*[º°O]?\s*PEL\s*PE/.test(norm) ||
-    /\bHGERJ\b/.test(norm) ||
+    /\b(?:HGERJ|HCE|ESAO|ESIE|ESEFEX|ESEQEX|ESACOSAAE)\b/.test(norm) ||
     /^A\s+CARGO\s+D[OA]/.test(norm)
   );
 }
@@ -371,14 +378,28 @@ function parseDateRangeIntoTargetMonthDays(
   return result;
 }
 
-function classifyCanonicalServiceKey(rawTitle: string): string {
-  const norm = normalizeMilitaryText(rawTitle);
+function isReforcoBannerLine(text: string): boolean {
+  const norm = normalizeMilitaryText(text).replace(/[–\-:]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!norm || norm.includes('/')) return false; // Ignore combined "SERVIÇO / REFORÇO" document header
+  return (
+    norm === 'REFORCO' ||
+    norm === 'ESCALA DE REFORCO' ||
+    norm === 'SERVICO DE REFORCO' ||
+    norm === 'SERVICOS DE REFORCO' ||
+    norm === 'PREVISAO DE REFORCO' ||
+    /^REFORCO\s+D[EA]\s+ESCALA/.test(norm)
+  );
+}
 
-  if (norm.includes('AUXILIAR') && norm.includes('CML')) return 'aux_sup_dia_cml';
-  if (norm.includes('AUXILIAR') && norm.includes('1') && norm.includes('DE') && norm.includes('REFORC')) {
+function classifyCanonicalServiceKey(rawTitle: string, inReforcoSection = false): string {
+  const norm = normalizeMilitaryText(rawTitle);
+  const isRef = /\bREFORC|\bREF\.?\b/.test(norm) || inReforcoSection;
+
+  if (/\bAUX(?:ILIAR)?\b/.test(norm) && norm.includes('CML')) return 'aux_sup_dia_cml';
+  if (/\bAUX(?:ILIAR)?\b/.test(norm) && norm.includes('1') && norm.includes('DE') && isRef) {
     return 'ref_aux_sp_dia_1de';
   }
-  if (norm.includes('AUXILIAR') && norm.includes('1') && norm.includes('DE')) {
+  if (/\bAUX(?:ILIAR)?\b/.test(norm) && norm.includes('1') && norm.includes('DE')) {
     return 'aux_sup_dia_1de';
   }
   if (norm.includes('SUPERIOR') && norm.includes('1') && norm.includes('DE')) {
@@ -387,16 +408,16 @@ function classifyCanonicalServiceKey(rawTitle: string): string {
   if (norm.includes('ADJ') && norm.includes('1') && norm.includes('DE')) {
     return 'adj_of_dia_1de';
   }
-  if (norm.includes('REFORC') && norm.includes('CMT') && norm.includes('2') && norm.includes('PEL')) {
+  if (isRef && norm.includes('2') && norm.includes('PEL') && (norm.includes('CMT') || norm.includes('SEG'))) {
     return 'ref_cmt_2_pel_seg';
   }
-  if (norm.includes('CMT') && norm.includes('2') && norm.includes('PEL')) {
+  if (norm.includes('2') && norm.includes('PEL') && (norm.includes('CMT') || norm.includes('SEG'))) {
     return 'cmt_2_pel_seg';
   }
-  if (norm.includes('REFORC') && norm.includes('CMT') && norm.includes('3') && norm.includes('PEL')) {
+  if (isRef && norm.includes('3') && norm.includes('PEL') && (norm.includes('CMT') || norm.includes('SEG'))) {
     return 'ref_cmt_3_pel_seg';
   }
-  if (norm.includes('CMT') && norm.includes('3') && norm.includes('PEL')) {
+  if (norm.includes('3') && norm.includes('PEL') && (norm.includes('CMT') || norm.includes('SEG'))) {
     return 'cmt_3_pel_seg';
   }
 
@@ -461,10 +482,10 @@ function isTitleContinuationLine(text: string): boolean {
   if (!norm || norm.length > 48) return false;
   if (isAnyOmText(norm) || isTableHeaderRow([norm]) || looksLikeEfetivoText(norm)) return false;
   return (
-    /^\(?\s*REFORCO\s*\)?$/.test(norm) ||
+    /^\(?\s*(?:REFORCO|REF\.?)\s*\)?$/.test(norm) ||
     /^\(?\s*SOBREAVISO\s*\)?$/.test(norm) ||
     /^\(?\s*RESERVA\s*\)?$/.test(norm) ||
-    /^[–\-]\s*(?:1\s*[ªA]\s*DE|QG\s*GUES|CML|9\s*[ªA]\s*BDA)/.test(norm)
+    /^[–\-]\s*(?:1\s*[ªA]\s*DE|QG\s*GUES|CML|9\s*[ªA]\s*BDA|REFORC|REF\b)/.test(norm)
   );
 }
 
@@ -905,22 +926,54 @@ export async function parseGuesScheduleFile(
   let layout: TableColumnLayout = { mode: 'standard' };
   let justSetTitle = false;
   let reachedObs = false;
+  let inReforcoSection = false;
 
-  // Continuation context for wrapped multi-line table cells within the current section
-  let lastOmWasFirstBiMec: boolean | null = null;
-  let lastStandardDays: number[] = [];
-  let pendingDaysForNextRow: number[] = [];
+  // Separate continuation contexts for left/right halves (handles two-up tables AND vertically-centered OM cells)
+  interface HalfRowContext {
+    lastOmWasFirstBiMec: boolean | null;
+    lastDays: number[];
+    pendingDays: number[];
+    pendingSoldier: string;
+  }
 
-  const resetRowContext = () => {
-    lastOmWasFirstBiMec = null;
-    lastStandardDays = [];
-    pendingDaysForNextRow = [];
+  const createRowContext = (): HalfRowContext => ({
+    lastOmWasFirstBiMec: null,
+    lastDays: [],
+    pendingDays: [],
+    pendingSoldier: '',
+  });
+
+  let leftCtx: HalfRowContext = createRowContext();
+  let rightCtx: HalfRowContext = createRowContext();
+
+  const flushPendingToLastOm = (ctx: HalfRowContext, bucket: InternalSectionBucket | undefined) => {
+    if (ctx.pendingDays.length === 0) return;
+    if (bucket && ctx.lastOmWasFirstBiMec !== null) {
+      for (const d of ctx.pendingDays) {
+        bucket.allDaysSeen.add(d);
+        if (ctx.lastOmWasFirstBiMec) {
+          bucket.unitDaysMap.set(d, { rawSoldier: ctx.pendingSoldier || undefined });
+        }
+      }
+      ctx.lastDays = [...ctx.pendingDays];
+    }
+    ctx.pendingDays = [];
+    ctx.pendingSoldier = '';
+  };
+
+  const resetAllRowContexts = () => {
+    const activeBucket = currentCanonical ? buckets.get(currentCanonical) : undefined;
+    flushPendingToLastOm(leftCtx, activeBucket);
+    flushPendingToLastOm(rightCtx, activeBucket);
+    leftCtx = createRowContext();
+    rightCtx = createRowContext();
   };
 
   const processStandardHalf = (
     halfChunks: PositionedChunk[],
     bucket: InternalSectionBucket,
-    halfLayout: TableColumnLayout
+    halfLayout: TableColumnLayout,
+    ctx: HalfRowContext
   ) => {
     const texts = halfChunks.map((c) => c.text.trim()).filter(Boolean);
     if (texts.length === 0) return;
@@ -1022,22 +1075,20 @@ export async function parseGuesScheduleFile(
           days = leading.days;
           remaining = [leading.tail, ...texts.slice(1)];
         } else {
-          // No leading days: could be continuation line (wrapped days, wrapped OM, or wrapped soldier name)
+          // No leading days: could be continuation line (OM-only centered cell, efetivo, or soldier name)
           if (looksLikeEfetivoText(fullHalf)) {
             if (!bucket.efetivo) bucket.efetivo = fullHalf;
             return;
           }
-          if (isAnyOmText(fullHalf) && pendingDaysForNextRow.length > 0) {
-            days = pendingDaysForNextRow;
-            pendingDaysForNextRow = [];
+          if (isAnyOmText(fullHalf)) {
             remaining = texts;
           } else if (
-            lastOmWasFirstBiMec &&
-            lastStandardDays.length > 0 &&
+            ctx.lastOmWasFirstBiMec &&
+            ctx.lastDays.length > 0 &&
             bucket.hasNamedSoldiers &&
             looksLikeSoldierName(fullHalf)
           ) {
-            for (const d of lastStandardDays) {
+            for (const d of ctx.lastDays) {
               const prev = bucket.unitDaysMap.get(d);
               if (prev && !prev.rawSoldier) {
                 bucket.unitDaysMap.set(d, { rawSoldier: fullHalf });
@@ -1083,37 +1134,46 @@ export async function parseGuesScheduleFile(
       }
     }
 
-    // Handle wrapped multi-line DIAS cell (days present, OM empty -> either continuation of previous OM or pending for next row)
+    // Case 1: Days-only line (no OM on this visual row).
+    // Buffer it so we know whether the next row is a vertically-centered OM or a fresh complete row!
     if (days.length > 0 && !omText) {
-      if (lastOmWasFirstBiMec !== null) {
-        for (const d of days) {
+      ctx.pendingDays = [...ctx.pendingDays, ...days];
+      if (rawSoldier && !ctx.pendingSoldier) ctx.pendingSoldier = rawSoldier;
+      return;
+    }
+
+    // Case 2: OM-only line (vertically centered OM cell in Word-exported PDF).
+    // Consume buffered pendingDays under THIS new OM!
+    if (days.length === 0 && omText) {
+      const isUnit = isFirstBiMecUnit(omText);
+      ctx.lastOmWasFirstBiMec = isUnit;
+      if (ctx.pendingDays.length > 0) {
+        const soldier = rawSoldier || ctx.pendingSoldier || undefined;
+        for (const d of ctx.pendingDays) {
           bucket.allDaysSeen.add(d);
-          if (lastOmWasFirstBiMec) {
-            bucket.unitDaysMap.set(d, { rawSoldier: rawSoldier || undefined });
+          if (isUnit) {
+            bucket.unitDaysMap.set(d, { rawSoldier: soldier });
           }
         }
-        lastStandardDays = days;
-      } else {
-        pendingDaysForNextRow = [...pendingDaysForNextRow, ...days];
+        ctx.lastDays = [...ctx.pendingDays];
+        ctx.pendingDays = [];
+        ctx.pendingSoldier = '';
       }
       return;
     }
 
-    if (days.length === 0 && omText && pendingDaysForNextRow.length > 0) {
-      days = pendingDaysForNextRow;
-      pendingDaysForNextRow = [];
-    }
-
-    if (days.length === 0) return;
-
-    const isUnit = isFirstBiMecUnit(omText);
-    lastOmWasFirstBiMec = omText ? isUnit : lastOmWasFirstBiMec;
-    lastStandardDays = days;
-
-    for (const d of days) {
-      bucket.allDaysSeen.add(d);
-      if (isUnit) {
-        bucket.unitDaysMap.set(d, { rawSoldier: rawSoldier || undefined });
+    // Case 3: Complete row (both days AND OM present).
+    // Any buffered pendingDays belonged to the PREVIOUS row's wrapped continuation -> flush them first!
+    if (days.length > 0 && omText) {
+      flushPendingToLastOm(ctx, bucket);
+      const isUnit = isFirstBiMecUnit(omText);
+      ctx.lastOmWasFirstBiMec = isUnit;
+      ctx.lastDays = days;
+      for (const d of days) {
+        bucket.allDaysSeen.add(d);
+        if (isUnit) {
+          bucket.unitDaysMap.set(d, { rawSoldier: rawSoldier || undefined });
+        }
       }
     }
   };
@@ -1131,10 +1191,18 @@ export async function parseGuesScheduleFile(
     if (reachedObs) break;
     if (isNoiseOrDocumentHeaderLine(fullLine)) continue;
 
+    // 0. Check standalone REFORÇO section divider banner
+    if (isReforcoBannerLine(fullLine)) {
+      resetAllRowContexts();
+      inReforcoSection = true;
+      justSetTitle = false;
+      continue;
+    }
+
     // 1. Check if this line is a Table Header row
     if (isTableHeaderRow(texts)) {
       justSetTitle = false;
-      resetRowContext();
+      resetAllRowContexts();
       layout = detectHeaderLayout(row, normLine);
 
       if (layout.mode === 'qg_gues_multi') {
@@ -1159,7 +1227,7 @@ export async function parseGuesScheduleFile(
       const prevKey = currentCanonical;
       const prevBucket = prevKey ? buckets.get(prevKey) : undefined;
       currentSectionTitle = `${currentSectionTitle} ${fullLine}`.replace(/\s+/g, ' ').trim();
-      const nextCanonical = classifyCanonicalServiceKey(currentSectionTitle);
+      const nextCanonical = classifyCanonicalServiceKey(currentSectionTitle, inReforcoSection);
       if (
         prevBucket &&
         prevKey !== nextCanonical &&
@@ -1183,10 +1251,10 @@ export async function parseGuesScheduleFile(
 
     // 3. Check if this line is a Section Title (supports titles split across any number of text runs!)
     if (isSectionTitleLine(fullLine)) {
+      resetAllRowContexts();
       currentSectionTitle = fullLine;
-      currentCanonical = classifyCanonicalServiceKey(fullLine);
+      currentCanonical = classifyCanonicalServiceKey(fullLine, inReforcoSection);
       justSetTitle = true;
-      resetRowContext();
 
       if (currentCanonical === 'servico_qg_gues_multi') {
         layout = { mode: 'qg_gues_multi' };
@@ -1290,7 +1358,7 @@ export async function parseGuesScheduleFile(
       const days = parseDateRangeIntoTargetMonthDays(dateChunk, year, month0);
       if (days.length > 0) {
         const isUnit = isFirstBiMecUnit(omText);
-        lastOmWasFirstBiMec = isUnit;
+        leftCtx.lastOmWasFirstBiMec = isUnit;
         for (const d of days) {
           bucket.allDaysSeen.add(d);
           if (isUnit) {
@@ -1308,45 +1376,56 @@ export async function parseGuesScheduleFile(
         continue;
       }
 
-      // Check if first chunk is an OM or a continuation line of wrapped days under the previous OM
+      // Separate OM, days, and efetivo cleanly (supporting vertically-centered OM cells)
       const firstIsOm = isAnyOmText(texts[0]);
-      let isUnitRow: boolean;
-      let piecesToScan: string[];
+      const firstIsPureDays = !firstIsOm && parseDaysListToken(texts[0], maxDays).length > 0;
 
-      if (firstIsOm) {
-        isUnitRow = isFirstBiMecUnit(texts[0]);
-        lastOmWasFirstBiMec = isUnitRow;
-        piecesToScan = texts.slice(1);
-      } else {
-        // Continuation line (e.g. wrapped days list "17, 21, 25 e 29" belonging to the OM on the row above)
-        const directContinuationDays = parseDaysListToken(texts[0], maxDays);
-        if (directContinuationDays.length > 0 && lastOmWasFirstBiMec !== null) {
-          isUnitRow = lastOmWasFirstBiMec;
-          piecesToScan = texts;
-        } else {
-          // Unknown OM text in first column -> treat as non-1º BI Mec OM row
-          isUnitRow = isFirstBiMecUnit(texts[0]);
-          lastOmWasFirstBiMec = isUnitRow;
-          piecesToScan = texts.slice(1);
+      if (firstIsPureDays) {
+        const contDays: number[] = [];
+        for (const piece of texts) {
+          if (looksLikeEfetivoText(piece)) {
+            if (!bucket.efetivo) bucket.efetivo = piece;
+            continue;
+          }
+          contDays.push(...parseDaysListToken(piece, maxDays));
         }
+        if (contDays.length > 0) {
+          leftCtx.pendingDays = [...leftCtx.pendingDays, ...contDays];
+        }
+        continue;
       }
 
       const rowDays: number[] = [];
-      for (const piece of piecesToScan) {
+      for (const piece of texts.slice(1)) {
         if (looksLikeEfetivoText(piece)) {
           if (!bucket.efetivo) bucket.efetivo = piece;
           continue;
         }
-        const parsedDays = parseDaysListToken(piece, maxDays);
-        if (parsedDays.length > 0) {
-          rowDays.push(...parsedDays);
-        }
+        rowDays.push(...parseDaysListToken(piece, maxDays));
       }
 
-      for (const d of rowDays) {
-        bucket.allDaysSeen.add(d);
-        if (isUnitRow) {
-          bucket.unitDaysMap.set(d, {});
+      const isUnitRow = isFirstBiMecUnit(texts[0]);
+      if (rowDays.length === 0) {
+        // OM-only centered cell -> assign buffered pendingDays to THIS new OM
+        leftCtx.lastOmWasFirstBiMec = isUnitRow;
+        if (leftCtx.pendingDays.length > 0) {
+          for (const d of leftCtx.pendingDays) {
+            bucket.allDaysSeen.add(d);
+            if (isUnitRow) bucket.unitDaysMap.set(d, {});
+          }
+          leftCtx.lastDays = [...leftCtx.pendingDays];
+          leftCtx.pendingDays = [];
+        }
+      } else {
+        // Complete OM + days row -> flush any previous row's continuation days first
+        flushPendingToLastOm(leftCtx, bucket);
+        leftCtx.lastOmWasFirstBiMec = isUnitRow;
+        leftCtx.lastDays = rowDays;
+        for (const d of rowDays) {
+          bucket.allDaysSeen.add(d);
+          if (isUnitRow) {
+            bucket.unitDaysMap.set(d, {});
+          }
         }
       }
       continue;
@@ -1356,12 +1435,15 @@ export async function parseGuesScheduleFile(
     if (layout.splitX !== undefined) {
       const leftChunks = row.chunks.filter((c) => chunkCenter(c) < layout.splitX!);
       const rightChunks = row.chunks.filter((c) => chunkCenter(c) >= layout.splitX!);
-      if (leftChunks.length > 0) processStandardHalf(leftChunks, bucket, layout);
-      if (rightChunks.length > 0) processStandardHalf(rightChunks, bucket, layout);
+      if (leftChunks.length > 0) processStandardHalf(leftChunks, bucket, layout, leftCtx);
+      if (rightChunks.length > 0) processStandardHalf(rightChunks, bucket, layout, rightCtx);
     } else {
-      processStandardHalf(row.chunks, bucket, layout);
+      processStandardHalf(row.chunks, bucket, layout, leftCtx);
     }
   }
+
+  // Flush any trailing buffered wrapped days at end of document
+  resetAllRowContexts();
 
   // Merge Carcerária (Reserva) into Carcerária (Sobreaviso) only if Reserva has 0 days for 1º BI Mec
   const carcerariaMain = buckets.get('carceraria_sobreaviso');
@@ -1608,6 +1690,51 @@ function detectMissingExtraRoles(
   return suggestions;
 }
 
+const INTERNAL_BATTALION_COLUMN_IDS = new Set([
+  'of_dia',
+  'adj_of_dia',
+  'cmt_gda_btl',
+  'cb_vila_of',
+  'cb_gda_btl',
+  'apoio_spa',
+  'tec_enfermagem_spa',
+]);
+
+const EXTERNAL_GUES_COLUMN_IDS = new Set([
+  'aux_sup_dia_cml',
+  'sup_dia_1de',
+  'aux_sup_dia_1de',
+  'ref_aux_sp_dia_1de',
+  'cmt_2_pel_seg',
+  'ref_cmt_2_pel_seg',
+  'of_dia_gues',
+  'adj_of_dia_gues',
+  'adj_of_dia_1de',
+  'padioleiro_hgerj',
+  'carceraria_sobreaviso',
+  'corneteiro_dia_gues',
+]);
+
+function isExternalGuesColumn(colId: string, colLabel: string): boolean {
+  const cid = colId.toLowerCase();
+  if (INTERNAL_BATTALION_COLUMN_IDS.has(cid)) return false;
+  if (EXTERNAL_GUES_COLUMN_IDS.has(cid) || cid.includes('_g_seg_')) return true;
+
+  const norm = normalizeMilitaryText(colLabel);
+  return (
+    /\bCML\b/.test(norm) ||
+    /\bGUES\b/.test(norm) ||
+    /\b1\s*[ªA]?\s*DE\b/.test(norm) ||
+    /\bPEL\s*SEG\b/.test(norm) ||
+    /\bG\s*SEG\b/.test(norm) ||
+    /\bHGERJ\b/.test(norm) ||
+    /\bCARCERARIA\b/.test(norm) ||
+    /\bCORNETEIRO\b/.test(norm) ||
+    /\bPADIOLEIRO\b/.test(norm) ||
+    /\bREF(?:ORC|\.|\s)/.test(norm)
+  );
+}
+
 export function matchGuesServicesToSchedules(
   doc: GuesParsedDocument,
   schedules: ScheduleModel[]
@@ -1616,17 +1743,52 @@ export function matchGuesServicesToSchedules(
   const unmatchedServices: GuesParsedService[] = [];
   const unmatchedExtraRoles: GuesMissingRoleSuggestion[] = [];
   const otherUnitOnlyServices: GuesParsedService[] = [];
+  const coveredColumnKeys = new Set<string>();
 
   for (const service of doc.services) {
     const targets = findMatchingTargetsForService(service, schedules);
     if (targets.length > 0) {
       matchedServices.push({ service, targets });
+      for (const t of targets) {
+        coveredColumnKeys.add(`${t.scheduleId}::${t.columnId}`);
+      }
       const missingRoles = detectMissingExtraRoles(service, targets, schedules);
       unmatchedExtraRoles.push(...missingRoles);
     } else if (service.daysForUnit.length > 0) {
       unmatchedServices.push(service);
     } else {
       otherUnitOnlyServices.push(service);
+    }
+  }
+
+  // Ensure every external GUEs / 1ª DE / CML / Reforço column NOT mentioned in this month's document
+  // (e.g. Ref Cmt 2º Pel Seg when no Reforço was ordered) is explicitly locked with X rather than left open!
+  for (const schedule of schedules) {
+    for (const col of schedule.columns) {
+      const colKey = `${schedule.id}::${col.id}`;
+      if (coveredColumnKeys.has(colKey)) continue;
+      if (!isExternalGuesColumn(col.id, col.label)) continue;
+
+      coveredColumnKeys.add(colKey);
+      matchedServices.push({
+        service: {
+          key: `absent_${schedule.id}_${col.id}`,
+          title: `${col.label} (Não previsto neste documento)`,
+          canonicalKey: col.id.toLowerCase(),
+          efetivo: '',
+          daysForUnit: [],
+          totalDaysInDoc: 0,
+          hasNamedSoldiers: false,
+        },
+        targets: [
+          {
+            scheduleId: schedule.id,
+            scheduleName: schedule.name,
+            columnId: col.id,
+            columnLabel: col.label,
+          },
+        ],
+      });
     }
   }
 

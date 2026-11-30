@@ -128,6 +128,8 @@ interface AdminDashboardProps {
   calendarDays: Record<string, CalendarDayOverride>;
   auditLogs: AuditLogEntry[];
   todayIso: string;
+  droppedGuesFile?: File | null;
+  onConsumeDroppedGuesFile?: () => void;
   onSessionExpired: () => void;
   onExitAdmin: () => void;
 }
@@ -194,6 +196,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   calendarDays,
   auditLogs,
   todayIso,
+  droppedGuesFile = null,
+  onConsumeDroppedGuesFile,
   onSessionExpired,
   onExitAdmin,
 }) => {
@@ -283,6 +287,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [multiAssignDate, setMultiAssignDate] = useState<string | null>(null);
   const [showGuesImportModal, setShowGuesImportModal] = useState(false);
   const [showFolgaPopup, setShowFolgaPopup] = useState(false);
+
+  useEffect(() => {
+    if (droppedGuesFile) {
+      setShowGuesImportModal(true);
+    }
+  }, [droppedGuesFile]);
 
   useEffect(() => subscribeGoogleAccessToken(setGoogleTokenState), []);
 
@@ -2958,6 +2968,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         schedules={schedules}
         entriesBySchedule={entriesBySchedule}
         personnel={personnel}
+        initialFile={droppedGuesFile}
+        onConsumeInitialFile={onConsumeDroppedGuesFile}
         onImported={({
           year,
           month0,
