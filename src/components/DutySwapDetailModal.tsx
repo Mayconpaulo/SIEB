@@ -142,6 +142,17 @@ export const DutyAssignmentBadge: React.FC<DutyAssignmentBadgeProps> = ({
   emptyFallback = <span className="text-[#4F6056] select-none">—</span>,
 }) => {
   const parsed = parseDutyCell(rawValue);
+  if (parsed.isNoService) {
+    return (
+      <span
+        title="Sem serviço do 1º BI Mec (Es) nesta data"
+        aria-label="Sem serviço do 1º BI Mec (Es)"
+        className="inline-flex items-center justify-center min-w-[26px] h-6 px-1.5 rounded border border-[#28352F] bg-[#0D1210] font-mono text-xs font-bold text-[#6E7E76] select-none"
+      >
+        X
+      </span>
+    );
+  }
   if (!parsed.raw) {
     return <>{emptyFallback}</>;
   }

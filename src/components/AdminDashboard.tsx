@@ -8,12 +8,16 @@ import {
   Briefcase,
   CalendarPlus,
   Check,
+  ChevronLeft,
+  ChevronRight,
   CloudUpload,
   ExternalLink,
   Eye,
   FileSpreadsheet,
+  FileUp,
   History,
   Layers,
+  Lock,
   Pencil,
   Plus,
   RefreshCw,
@@ -22,6 +26,7 @@ import {
   Table2,
   TableProperties,
   Trash2,
+  Unlock,
   Users,
   X,
 } from 'lucide-react';
@@ -51,10 +56,13 @@ import {
   GoogleSheetsAuthError,
   syncScheduleChangesToGoogleSheets,
 } from '../lib/googleSheetsService';
+import { MONTH_NAMES_PT_FULL } from '../lib/guesDocumentParser';
 import {
   formatDutyCell,
   formatPersonnelDisplay,
   inferRankFilterFromScheduleContext,
+  isNoServiceMarker,
+  NO_SERVICE_MARKER,
   parseDutyCell,
   parseMilitaryInput,
 } from '../lib/matrixEngine';
@@ -102,6 +110,8 @@ import { AdminPersonnelTab } from './AdminPersonnelTab';
 import { AdminUsersTab } from './AdminUsersTab';
 import { AuditHistoryView } from './AuditHistoryView';
 import { DynamicMatrixView } from './DynamicMatrixView';
+import { GuesImportModal } from './GuesImportModal';
+import { MultiAssignSeniorityModal } from './MultiAssignSeniorityModal';
 import { PersonnelAutocompleteInput } from './PersonnelAutocompleteInput';
 
 interface AdminDashboardProps {
@@ -162,6 +172,7 @@ const GoogleMiniIcon: React.FC<{ className?: string }> = ({ className = 'w-4 h-4
 
 function formatDiffDisplayValue(raw: string): string {
   const parsed = parseDutyCell(raw);
+  if (parsed.isNoService) return 'X (Sem serviço 1º BI Mec)';
   if (!parsed.raw || raw === '—') return '—';
   if (parsed.isSwap && parsed.substituteLabel) {
     return `${parsed.substituteLabel} (Troca · Escalado: ${parsed.scheduledLabel})`;
@@ -256,6 +267,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     substituteValue: string;
   } | null>(null);
 
+  // Month/Year + De/Até filter for Editar Escalas
+  const todayParts = useMemo(() => {
+    const [y, m] = todayIso.split('-');
+    return { year: y || '2026', month: m || '11' };
+  }, [todayIso]);
+  const [filterYear, setFilterYear] = useState<string>(todayParts.year);
+  const [filterMonth, setFilterMonth] = useState<string>(todayParts.month);
+  const [filterDateFrom, setFilterDateFrom] = useState('');
+  const [filterDateTo, setFilterDateTo] = useState('');
+
+  // Multi-Assign by Seniority modal & GUEs PDF Import modal
+  const [multiAssignDate, setMultiAssignDate] = useState<string | null>(null);
+  const [showGuesImportModal, setShowGuesImportModal] = useState(false);
+
   useEffect(() => subscribeGoogleAccessToken(setGoogleTokenState), []);
 
   // Model editor modal (create new schedule or edit existing schedule & columns)
@@ -280,34 +305,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, [schedules, selectedSchedule]);
 
-  // Automatically persist the official battalion roster into Firestore once per admin session
+  // Automatically persist official battalion roster & deactivate any legacy Sd/Sd EV docs once per admin session
   const battalionSyncAttemptedRef = useRef(false);
   useEffect(() => {
     if (!personnelLoaded || battalionSyncAttemptedRef.current) return;
     const pending = countPendingBattalionSync(personnel);
-    if (pending <= 0) {
-      battalionSyncAttemptedRef.current = true;
-      return;
-    }
     battalionSyncAttemptedRef.current = true;
     let cancelled = false;
-    setBusyMessage(`Sincronizando efetivo do batalhão no banco online (${pending})...`);
+    if (pending > 0) {
+      setBusyMessage(`Sincronizando efetivo do batalhão no banco online (${pending})...`);
+    }
     void syncBattalionPersonnelToFirestore(adminToken, personnel)
-      .then(({ created, updated }) => {
+      .then(({ created, updated, deactivatedSoldiers }) => {
         if (cancelled) return;
-        if (created > 0 || updated > 0) {
+        if (created > 0 || updated > 0 || deactivatedSoldiers > 0) {
           setFeedback({
             type: 'success',
-            text: `Relação oficial do batalhão sincronizada no banco online (${created} cadastrado(s), ${updated} atualizado(s)).`,
+            text: `Relação oficial do batalhão sincronizada no banco online (${created} cadastrado(s), ${updated} atualizado(s)${
+              deactivatedSoldiers > 0 ? `, ${deactivatedSoldiers} soldado(s) removido(s)` : ''
+            }).`,
           });
         }
       })
       .catch((err) => {
         if (cancelled) return;
-        handleActionError(err);
+        if (pending > 0) handleActionError(err);
       })
       .finally(() => {
-        if (!cancelled) setBusyMessage('');
+        if (!cancelled && pending > 0) setBusyMessage('');
       });
 
     return () => {
@@ -451,6 +476,80 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [draftEntries, savedEntries, selectedSchedule]);
 
   const modifiedDatesSet = useMemo(() => new Set(pendingDiffs.map((d) => d.date)), [pendingDiffs]);
+
+  const availableEntryYears = useMemo(() => {
+    const set = new Set<string>([todayParts.year, String(Number(todayParts.year) + 1)]);
+    for (const e of draftEntries) {
+      if (e.date.length >= 4) set.add(e.date.slice(0, 4));
+    }
+    return [...set].sort();
+  }, [draftEntries, todayParts.year]);
+
+  // If the selected month has zero entries when switching schedules, jump gracefully to the latest month available
+  useEffect(() => {
+    if (draftEntries.length === 0) return;
+    if (filterDateFrom || filterDateTo || filterMonth === 'all') return;
+    const hasInFilter = draftEntries.some(
+      (e) =>
+        (filterYear === 'all' || e.date.slice(0, 4) === filterYear) &&
+        e.date.slice(5, 7) === filterMonth
+    );
+    if (!hasInFilter) {
+      const todayMatch = draftEntries.find((e) => e.date === todayIso);
+      const ref = todayMatch ?? draftEntries[draftEntries.length - 1];
+      setFilterYear(ref.date.slice(0, 4));
+      setFilterMonth(ref.date.slice(5, 7));
+    }
+  }, [selectedScheduleId, draftEntries.length]);
+
+  const filteredDraftEntries = useMemo(() => {
+    const useCustom = Boolean(filterDateFrom || filterDateTo);
+    return draftEntries.filter((entry) => {
+      if (useCustom) {
+        if (filterDateFrom && entry.date < filterDateFrom) return false;
+        if (filterDateTo && entry.date > filterDateTo) return false;
+        return true;
+      }
+      if (filterYear !== 'all' && entry.date.slice(0, 4) !== filterYear) return false;
+      if (filterMonth !== 'all' && entry.date.slice(5, 7) !== filterMonth) return false;
+      return true;
+    });
+  }, [draftEntries, filterDateFrom, filterDateTo, filterYear, filterMonth]);
+
+  const hiddenModifiedDatesCount = useMemo(() => {
+    const visibleDates = new Set(filteredDraftEntries.map((e) => e.date));
+    let count = 0;
+    for (const d of modifiedDatesSet) {
+      if (!visibleDates.has(d)) count += 1;
+    }
+    return count;
+  }, [filteredDraftEntries, modifiedDatesSet]);
+
+  const multiAssignEntry = useMemo(
+    () => (multiAssignDate ? draftEntries.find((e) => e.date === multiAssignDate) ?? null : null),
+    [multiAssignDate, draftEntries]
+  );
+
+  const stepAdminMonth = (delta: number) => {
+    setFilterDateFrom('');
+    setFilterDateTo('');
+    const baseY = filterYear === 'all' ? Number(todayParts.year) : Number(filterYear);
+    const baseM0 =
+      filterMonth === 'all' ? Number(todayParts.month) - 1 : Number(filterMonth) - 1;
+    const next = new Date(baseY, baseM0 + delta, 1);
+    setFilterYear(String(next.getFullYear()));
+    setFilterMonth(String(next.getMonth() + 1).padStart(2, '0'));
+  };
+
+  const applyMultiAssignPatch = (date: string, assignmentsPatch: Record<string, string>) => {
+    setDraftEntries((prev) =>
+      prev.map((row) =>
+        row.date === date
+          ? { ...row, assignments: { ...row.assignments, ...assignmentsPatch } }
+          : row
+      )
+    );
+  };
 
   // Continuously persist unsaved schedule cell edits so an auto-update reload never loses typed cells
   useEffect(() => {
@@ -1232,6 +1331,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                 <button
                   type="button"
+                  onClick={() => setShowGuesImportModal(true)}
+                  className="btl-btn btl-btn-gold min-h-[40px] px-3.5 py-1.5 text-xs sm:text-sm"
+                >
+                  <FileUp className="w-4 h-4" />
+                  <span>Importar Escala GUEs</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setShowPeriodModal(true)}
                   className="btl-btn btl-btn-secondary min-h-[40px] px-3.5 py-1.5 text-xs sm:text-sm"
                 >
@@ -1271,6 +1379,120 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       : 'Sem alterações pendentes'}
                   </span>
                 </button>
+              </div>
+            </div>
+
+            {/* Month / Year & De / Até Filter Bar */}
+            <div className="btl-panel px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => stepAdminMonth(-1)}
+                  aria-label="Mês anterior"
+                  className="btl-btn btl-btn-secondary min-w-[36px] min-h-[36px] p-0"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <select
+                  value={filterDateFrom || filterDateTo ? 'all' : filterMonth}
+                  onChange={(e) => {
+                    setFilterDateFrom('');
+                    setFilterDateTo('');
+                    setFilterMonth(e.target.value);
+                  }}
+                  aria-label="Filtrar mês na edição"
+                  className="btl-select w-auto min-h-[36px] px-2.5 py-1 text-xs sm:text-sm"
+                >
+                  <option value="all">Todos os meses</option>
+                  {MONTH_NAMES_PT_FULL.map((label, idx) => (
+                    <option key={label} value={String(idx + 1).padStart(2, '0')}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={filterDateFrom || filterDateTo ? 'all' : filterYear}
+                  onChange={(e) => {
+                    setFilterDateFrom('');
+                    setFilterDateTo('');
+                    setFilterYear(e.target.value);
+                  }}
+                  aria-label="Filtrar ano na edição"
+                  className="btl-select w-auto min-h-[36px] px-2.5 py-1 text-xs sm:text-sm font-mono"
+                >
+                  <option value="all">Todos anos</option>
+                  {availableEntryYears.map((yr) => (
+                    <option key={yr} value={yr}>
+                      {yr}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => stepAdminMonth(1)}
+                  aria-label="Próximo mês"
+                  className="btl-btn btl-btn-secondary min-w-[36px] min-h-[36px] p-0"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+                <span className="text-xs text-[#A4B3AB] font-mono tabular-nums ml-1.5">
+                  {filteredDraftEntries.length}/{draftEntries.length} dias
+                </span>
+                {hiddenModifiedDatesCount > 0 && (
+                  <span className="text-[11px] font-medium text-[#DFBE78] ml-1">
+                    · +{hiddenModifiedDatesCount} data(s) editada(s) em outro mês
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1.5 text-xs text-[#A4B3AB]">
+                  <span>De</span>
+                  <input
+                    type="date"
+                    value={filterDateFrom}
+                    onChange={(e) => {
+                      setFilterDateFrom(e.target.value);
+                      if (e.target.value) {
+                        setFilterMonth('all');
+                        setFilterYear('all');
+                      }
+                    }}
+                    className="btl-input w-auto min-h-[34px] px-2 py-1 text-xs font-mono"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-xs text-[#A4B3AB]">
+                  <span>Até</span>
+                  <input
+                    type="date"
+                    value={filterDateTo}
+                    onChange={(e) => {
+                      setFilterDateTo(e.target.value);
+                      if (e.target.value) {
+                        setFilterMonth('all');
+                        setFilterYear('all');
+                      }
+                    }}
+                    className="btl-input w-auto min-h-[34px] px-2 py-1 text-xs font-mono"
+                  />
+                </label>
+                {(filterMonth !== 'all' ||
+                  filterYear !== 'all' ||
+                  filterDateFrom ||
+                  filterDateTo) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilterMonth('all');
+                      setFilterYear('all');
+                      setFilterDateFrom('');
+                      setFilterDateTo('');
+                    }}
+                    className="btl-btn btl-btn-secondary min-h-[34px] px-2.5 py-1 text-xs"
+                  >
+                    Ver tudo
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1330,8 +1552,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <table className="w-full border-collapse text-left">
                   <thead>
                     <tr className="bg-[#161D1A] text-[#F1F5F3] border-b border-[#28352F]">
-                      <th className="sticky left-0 z-20 bg-[#161D1A] px-3.5 py-3.5 text-xs font-semibold border-r border-[#28352F] whitespace-nowrap min-w-[168px]">
-                        Data / Dia
+                      <th className="sticky left-0 z-20 bg-[#161D1A] px-3 py-3.5 text-xs font-semibold border-r border-[#28352F] whitespace-nowrap min-w-[202px]">
+                        Escalar / Data
                       </th>
                       <th className="px-3 py-3.5 text-xs font-semibold border-r border-[#1F2924] whitespace-nowrap min-w-[138px]">
                         Vermelha / Feriado
@@ -1350,205 +1572,264 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#1C2521] text-sm">
-                    {draftEntries.map((entry) => {
-                      const isDirty = modifiedDatesSet.has(entry.date);
-                      return (
-                        <tr
-                          key={entry.date}
-                          className={
-                            isDirty
-                              ? 'bg-[#1C1810]'
-                              : entry.isRedScale
-                              ? 'bg-[#221214]/70'
-                              : 'bg-transparent hover:bg-[#161D1A]'
-                          }
+                    {filteredDraftEntries.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={selectedSchedule.columns.length + 3}
+                          className="px-6 py-10 text-center text-xs sm:text-sm text-[#A4B3AB]"
                         >
-                          <td
-                            className={`sticky left-0 z-10 px-3.5 py-2 border-r border-[#28352F] whitespace-nowrap ${
+                          Nenhuma data cadastrada neste mês/período. Use "Importar Escala GUEs", "Criar novo período" ou clique em "Ver tudo".
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredDraftEntries.map((entry) => {
+                        const isDirty = modifiedDatesSet.has(entry.date);
+                        return (
+                          <tr
+                            key={entry.date}
+                            className={
                               isDirty
                                 ? 'bg-[#1C1810]'
                                 : entry.isRedScale
-                                ? 'bg-[#221214]'
-                                : 'bg-[#111614]'
-                            }`}
+                                ? 'bg-[#221214]/70'
+                                : 'bg-transparent hover:bg-[#161D1A]'
+                            }
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <span
-                                className={`font-mono text-xs font-semibold tabular-nums ${
-                                  entry.isRedScale
-                                    ? 'text-[#FCA5A5]'
-                                    : isDirty
-                                    ? 'text-[#DFBE78]'
-                                    : 'text-[#F1F5F3]'
-                                }`}
-                              >
-                                {formatShortDatePt(entry.date)} ({entry.dayOfWeek})
-                              </span>
-                              <button
-                                type="button"
-                                title="Alterar data desta linha"
-                                onClick={() => {
-                                  setRenamingEntry(entry);
-                                  setNewDateValue(entry.date);
-                                }}
-                                className="p-1.5 text-[#A4B3AB] hover:text-[#F1F5F3] rounded transition-colors cursor-pointer"
-                                aria-label={`Alterar data ${entry.date}`}
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </td>
-
-                          <td className="px-3 py-2 border-r border-[#1C2521] whitespace-nowrap">
-                            <div className="flex items-center gap-2">
-                              <input
-                                type="checkbox"
-                                checked={entry.isRedScale}
-                                onChange={(e) =>
-                                  updateDraftMeta(entry.date, { isRedScale: e.target.checked })
-                                }
-                                aria-label={`Escala vermelha em ${entry.date}`}
-                                className="accent-[#F87171]"
-                              />
-                              <input
-                                type="text"
-                                value={entry.holidayLabel}
-                                maxLength={BLUEPRINT_LIMITS.MAX_HOLIDAY_LEN}
-                                onChange={(e) =>
-                                  updateDraftMeta(entry.date, { holidayLabel: e.target.value })
-                                }
-                                placeholder="Feriado..."
-                                className="w-24 px-2 py-1 text-xs text-[#F1F5F3] placeholder:text-[#55665E] bg-[#0D1210] border border-[#28352F] rounded-md focus:outline-none focus:border-[#C8A45D]"
-                              />
-                            </div>
-                          </td>
-
-                          {selectedSchedule.columns.map((col) => {
-                            const rawCellVal = entry.assignments[col.id] ?? '';
-                            const parsedCell = parseDutyCell(rawCellVal);
-                            const openSwapModal = () =>
-                              setEditingSwapCell({
-                                date: entry.date,
-                                colId: col.id,
-                                colLabel: col.label,
-                                isRedScale: entry.isRedScale,
-                                scheduledValue: parsedCell.scheduledLabel,
-                                hasSwap: parsedCell.isSwap || Boolean(parsedCell.scheduledLabel),
-                                substituteValue: parsedCell.substituteLabel ?? '',
-                              });
-
-                            return (
-                              <td
-                                key={col.id}
-                                className="px-2 py-1.5 border-r border-[#1C2521]"
-                              >
-                                {parsedCell.isSwap && parsedCell.substituteLabel ? (
+                            <td
+                              className={`sticky left-0 z-10 px-2.5 py-2 border-r border-[#28352F] whitespace-nowrap ${
+                                isDirty
+                                  ? 'bg-[#1C1810]'
+                                  : entry.isRedScale
+                                  ? 'bg-[#221214]'
+                                  : 'bg-[#111614]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                <div className="flex items-center gap-1.5">
                                   <button
                                     type="button"
-                                    onClick={openSwapModal}
-                                    title={`Troca: ficou ${parsedCell.substituteLabel} no lugar de ${parsedCell.scheduledLabel} (clique para editar)`}
-                                    className="w-full min-h-[36px] px-2.5 py-1 rounded-md border border-[#275776] bg-[#102431] hover:bg-[#153042] text-left flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                                    title="Escalar vários militares neste dia por antiguidade"
+                                    aria-label={`Escalar por antiguidade em ${entry.date}`}
+                                    onClick={() => setMultiAssignDate(entry.date)}
+                                    className="inline-flex items-center justify-center w-7 h-7 rounded-md bg-[#13281E] hover:bg-[#1A392A] border border-[#2D6248] text-[#DFBE78] transition-colors cursor-pointer shrink-0"
                                   >
-                                    <div className="min-w-0">
-                                      <div className="text-xs font-semibold text-[#7DD3FC] truncate flex items-center gap-1">
-                                        <ArrowLeftRight className="w-3 h-3 text-[#38BDF8] shrink-0" />
-                                        <span className="truncate">
-                                          {parsedCell.substituteLabel}
-                                        </span>
-                                      </div>
-                                      <div className="text-[10px] text-[#A4B3AB] truncate">
-                                        Esc: {parsedCell.scheduledLabel}
-                                      </div>
-                                    </div>
-                                    <Pencil className="w-3 h-3 text-[#7DD3FC] shrink-0" />
+                                    <Users className="w-3.5 h-3.5" />
                                   </button>
-                                ) : (
-                                  <div className="flex items-center gap-1">
-                                    <PersonnelAutocompleteInput
-                                      compact
-                                      className="flex-1 min-w-0"
-                                      value={rawCellVal}
-                                      maxLength={BLUEPRINT_LIMITS.MAX_ASSIGNMENT_LEN}
-                                      personnel={personnel}
-                                      restOrderContext={{
-                                        targetDate: entry.date,
-                                        isRedScale: entry.isRedScale,
-                                        entriesBySchedule: liveEntriesBySchedule,
-                                        missions,
-                                        calendarDays,
-                                        defaultRankFilter: inferRankFilterFromScheduleContext(
-                                          `${selectedSchedule.name} ${col.label}`,
-                                          availablePersonnelRanks
-                                        ),
-                                      }}
-                                      onChange={(nextVal) =>
-                                        updateDraftCell(entry.date, col.id, nextVal)
-                                      }
-                                      onSelectPerson={(person) =>
-                                        updateDraftCell(
-                                          entry.date,
-                                          col.id,
-                                          formatPersonnelDisplay(person)
-                                        )
-                                      }
-                                      onQuickCreate={handleQuickCreateFromCell}
-                                      placeholder="—"
-                                      ariaLabel={`${col.label} em ${entry.date}`}
-                                    />
+                                  <span
+                                    className={`font-mono text-xs font-semibold tabular-nums ${
+                                      entry.isRedScale
+                                        ? 'text-[#FCA5A5]'
+                                        : isDirty
+                                        ? 'text-[#DFBE78]'
+                                        : 'text-[#F1F5F3]'
+                                    }`}
+                                  >
+                                    {formatShortDatePt(entry.date)} ({entry.dayOfWeek})
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  title="Alterar data desta linha"
+                                  onClick={() => {
+                                    setRenamingEntry(entry);
+                                    setNewDateValue(entry.date);
+                                  }}
+                                  className="p-1.5 text-[#A4B3AB] hover:text-[#F1F5F3] rounded transition-colors cursor-pointer"
+                                  aria-label={`Alterar data ${entry.date}`}
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+
+                            <td className="px-3 py-2 border-r border-[#1C2521] whitespace-nowrap">
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="checkbox"
+                                  checked={entry.isRedScale}
+                                  onChange={(e) =>
+                                    updateDraftMeta(entry.date, { isRedScale: e.target.checked })
+                                  }
+                                  aria-label={`Escala vermelha em ${entry.date}`}
+                                  className="accent-[#F87171]"
+                                />
+                                <input
+                                  type="text"
+                                  value={entry.holidayLabel}
+                                  maxLength={BLUEPRINT_LIMITS.MAX_HOLIDAY_LEN}
+                                  onChange={(e) =>
+                                    updateDraftMeta(entry.date, { holidayLabel: e.target.value })
+                                  }
+                                  placeholder="Feriado..."
+                                  className="w-24 px-2 py-1 text-xs text-[#F1F5F3] placeholder:text-[#55665E] bg-[#0D1210] border border-[#28352F] rounded-md focus:outline-none focus:border-[#C8A45D]"
+                                />
+                              </div>
+                            </td>
+
+                            {selectedSchedule.columns.map((col) => {
+                              const rawCellVal = entry.assignments[col.id] ?? '';
+                              const parsedCell = parseDutyCell(rawCellVal);
+                              const isLockedNoService = isNoServiceMarker(rawCellVal);
+
+                              const openSwapModal = () =>
+                                setEditingSwapCell({
+                                  date: entry.date,
+                                  colId: col.id,
+                                  colLabel: col.label,
+                                  isRedScale: entry.isRedScale,
+                                  scheduledValue: parsedCell.scheduledLabel,
+                                  hasSwap: parsedCell.isSwap || Boolean(parsedCell.scheduledLabel),
+                                  substituteValue: parsedCell.substituteLabel ?? '',
+                                });
+
+                              return (
+                                <td
+                                  key={col.id}
+                                  className="px-2 py-1.5 border-r border-[#1C2521]"
+                                >
+                                  {isLockedNoService ? (
+                                    <div
+                                      title="Dia sem serviço do 1º BI Mec (Es) — bloqueado conforme Escala GUEs"
+                                      className="group w-full min-h-[36px] px-2.5 py-1 rounded-md border border-[#1F2924] bg-[#0B0F0D] flex items-center justify-between gap-2 select-none"
+                                    >
+                                      <span className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-[#6E7E76]">
+                                        <Lock className="w-3 h-3 text-[#4B5A53]" />
+                                        <span>X</span>
+                                        <span className="font-sans text-[10px] font-normal text-[#4B5A53]">
+                                          Sem serviço
+                                        </span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => updateDraftCell(entry.date, col.id, '')}
+                                        title="Liberar esta célula manualmente"
+                                        aria-label={`Liberar ${col.label} em ${entry.date}`}
+                                        className="opacity-35 group-hover:opacity-100 p-1 rounded text-[#A4B3AB] hover:text-[#DFBE78] hover:bg-[#161D1A] transition-all cursor-pointer"
+                                      >
+                                        <Unlock className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                  ) : parsedCell.isSwap && parsedCell.substituteLabel ? (
                                     <button
                                       type="button"
                                       onClick={openSwapModal}
-                                      title={
-                                        parsedCell.scheduledLabel
-                                          ? 'Registrar troca (outro militar ficou no lugar)'
-                                          : 'Escalar ou registrar troca'
-                                      }
-                                      aria-label={`Troca de serviço em ${col.label} dia ${entry.date}`}
-                                      className={`min-w-[30px] min-h-[30px] rounded-md border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
-                                        parsedCell.scheduledLabel
-                                          ? 'bg-[#102431] border-[#275776] text-[#7DD3FC] hover:bg-[#153042]'
-                                          : 'bg-transparent border-transparent text-[#55665E] hover:text-[#A4B3AB] hover:border-[#28352F]'
-                                      }`}
+                                      title={`Troca: ficou ${parsedCell.substituteLabel} no lugar de ${parsedCell.scheduledLabel} (clique para editar)`}
+                                      className="w-full min-h-[36px] px-2.5 py-1 rounded-md border border-[#275776] bg-[#102431] hover:bg-[#153042] text-left flex items-center justify-between gap-2 transition-colors cursor-pointer"
                                     >
-                                      <ArrowLeftRight className="w-3.5 h-3.5" />
+                                      <div className="min-w-0">
+                                        <div className="text-xs font-semibold text-[#7DD3FC] truncate flex items-center gap-1">
+                                          <ArrowLeftRight className="w-3 h-3 text-[#38BDF8] shrink-0" />
+                                          <span className="truncate">
+                                            {parsedCell.substituteLabel}
+                                          </span>
+                                        </div>
+                                        <div className="text-[10px] text-[#A4B3AB] truncate">
+                                          Esc: {parsedCell.scheduledLabel}
+                                        </div>
+                                      </div>
+                                      <Pencil className="w-3 h-3 text-[#7DD3FC] shrink-0" />
                                     </button>
-                                  </div>
-                                )}
-                              </td>
-                            );
-                          })}
+                                  ) : (
+                                    <div className="flex items-center gap-1">
+                                      <PersonnelAutocompleteInput
+                                        compact
+                                        className="flex-1 min-w-0"
+                                        value={rawCellVal}
+                                        maxLength={BLUEPRINT_LIMITS.MAX_ASSIGNMENT_LEN}
+                                        personnel={personnel}
+                                        restOrderContext={{
+                                          targetDate: entry.date,
+                                          isRedScale: entry.isRedScale,
+                                          entriesBySchedule: liveEntriesBySchedule,
+                                          missions,
+                                          calendarDays,
+                                          defaultRankFilter: inferRankFilterFromScheduleContext(
+                                            `${selectedSchedule.name} ${col.label}`,
+                                            availablePersonnelRanks
+                                          ),
+                                        }}
+                                        onChange={(nextVal) =>
+                                          updateDraftCell(entry.date, col.id, nextVal)
+                                        }
+                                        onSelectPerson={(person) =>
+                                          updateDraftCell(
+                                            entry.date,
+                                            col.id,
+                                            formatPersonnelDisplay(person)
+                                          )
+                                        }
+                                        onQuickCreate={handleQuickCreateFromCell}
+                                        placeholder="—"
+                                        ariaLabel={`${col.label} em ${entry.date}`}
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={openSwapModal}
+                                        title={
+                                          parsedCell.scheduledLabel
+                                            ? 'Registrar troca (outro militar ficou no lugar)'
+                                            : 'Escalar ou registrar troca'
+                                        }
+                                        aria-label={`Troca de serviço em ${col.label} dia ${entry.date}`}
+                                        className={`min-w-[30px] min-h-[30px] rounded-md border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                                          parsedCell.scheduledLabel
+                                            ? 'bg-[#102431] border-[#275776] text-[#7DD3FC] hover:bg-[#153042]'
+                                            : 'bg-transparent border-transparent text-[#55665E] hover:text-[#A4B3AB] hover:border-[#28352F]'
+                                        }`}
+                                      >
+                                        <ArrowLeftRight className="w-3.5 h-3.5" />
+                                      </button>
+                                      {!parsedCell.scheduledLabel && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            updateDraftCell(entry.date, col.id, NO_SERVICE_MARKER)
+                                          }
+                                          title="Bloquear célula com X (sem serviço)"
+                                          aria-label={`Marcar X em ${col.label} dia ${entry.date}`}
+                                          className="min-w-[26px] min-h-[30px] rounded-md border border-transparent text-[#4B5A53] hover:text-[#A4B3AB] hover:border-[#28352F] flex items-center justify-center shrink-0 transition-colors cursor-pointer font-mono text-[11px] font-bold"
+                                        >
+                                          X
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+                                </td>
+                              );
+                            })}
 
-                          <td className="px-3 py-1.5 text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              disabled={!isCloudSynced}
-                              onClick={() =>
-                                setConfirmAction({
-                                  title: 'Excluir registro diário',
-                                  description: `Tem certeza que deseja remover a data ${formatFullDatePt(entry.date)} da escala "${selectedSchedule.name}"? Esta ação será registrada no histórico.`,
-                                  confirmLabel: 'Excluir data',
-                                  onConfirm: async () => {
-                                    await deleteSingleEntry(
-                                      adminToken,
-                                      selectedSchedule,
-                                      entry.date
-                                    );
-                                    setFeedback({
-                                      type: 'success',
-                                      text: `Data ${formatShortDatePt(entry.date)} removida com sucesso.`,
-                                    });
-                                  },
-                                })
-                              }
-                              className="p-2 text-[#FCA5A5] hover:bg-[#241214] disabled:opacity-35 rounded-lg transition-colors cursor-pointer"
-                              aria-label={`Excluir registro ${entry.date}`}
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
+                            <td className="px-3 py-1.5 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                disabled={!isCloudSynced}
+                                onClick={() =>
+                                  setConfirmAction({
+                                    title: 'Excluir registro diário',
+                                    description: `Tem certeza que deseja remover a data ${formatFullDatePt(entry.date)} da escala "${selectedSchedule.name}"? Esta ação será registrada no histórico.`,
+                                    confirmLabel: 'Excluir data',
+                                    onConfirm: async () => {
+                                      await deleteSingleEntry(
+                                        adminToken,
+                                        selectedSchedule,
+                                        entry.date
+                                      );
+                                      setFeedback({
+                                        type: 'success',
+                                        text: `Data ${formatShortDatePt(entry.date)} removida com sucesso.`,
+                                      });
+                                    },
+                                  })
+                                }
+                                className="p-2 text-[#FCA5A5] hover:bg-[#241214] disabled:opacity-35 rounded-lg transition-colors cursor-pointer"
+                                aria-label={`Excluir registro ${entry.date}`}
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -2542,6 +2823,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Multi-Assign Personnel by Official Seniority Modal */}
+      <MultiAssignSeniorityModal
+        isOpen={Boolean(multiAssignEntry)}
+        onClose={() => setMultiAssignDate(null)}
+        schedule={selectedSchedule}
+        entry={multiAssignEntry}
+        personnel={personnel}
+        entriesBySchedule={liveEntriesBySchedule}
+        missions={missions}
+        calendarDays={calendarDays}
+        onApply={applyMultiAssignPatch}
+      />
+
+      {/* GUEs Monthly Schedule Document Import Modal */}
+      <GuesImportModal
+        isOpen={showGuesImportModal}
+        onClose={() => setShowGuesImportModal(false)}
+        adminToken={adminToken}
+        isCloudSynced={isCloudSynced}
+        schedules={schedules}
+        entriesBySchedule={entriesBySchedule}
+        personnel={personnel}
+        onImported={({
+          year,
+          month0,
+          schedulesUpdated,
+          unlockedCells,
+          lockedCells,
+          prefilledCells,
+        }) => {
+          setFilterDateFrom('');
+          setFilterDateTo('');
+          setFilterYear(String(year));
+          setFilterMonth(String(month0 + 1).padStart(2, '0'));
+          setFeedback({
+            type: 'success',
+            text: `Escala GUEs (${MONTH_NAMES_PT_FULL[month0]}/${year}) aplicada em ${schedulesUpdated} escala(s): ${unlockedCells} dia(s) do 1º BI Mec liberado(s), ${lockedCells} célula(s) bloqueada(s) com X${
+              prefilledCells > 0 ? ` e ${prefilledCells} militar(es) pré-preenchido(s)` : ''
+            }.`,
+          });
+        }}
+        onActionError={handleActionError}
+      />
 
       {/* Subtle Bottom Action Bar to Exit Admin */}
       <div className="flex justify-end pt-2">

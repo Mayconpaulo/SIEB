@@ -24,6 +24,7 @@ import {
 } from '../lib/googleSheetsService';
 import {
   buildImportMergePlan,
+  comparePersonnelBySeniority,
   formatPersonnelDisplay,
   normalizeMilitaryText,
   parseMilitaryInput,
@@ -227,10 +228,15 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
     setBusyMessage(`Sincronizando ${pendingSyncCount} militar(es) no banco online...`);
     setFeedback(null);
     try {
-      const { created, updated } = await syncBattalionPersonnelToFirestore(adminToken, personnel);
+      const { created, updated, deactivatedSoldiers } = await syncBattalionPersonnelToFirestore(
+        adminToken,
+        personnel
+      );
       setFeedback({
         type: 'success',
-        text: `Efetivo sincronizado no banco online: ${created} cadastrado(s), ${updated} atualizado(s).`,
+        text: `Efetivo sincronizado no banco online: ${created} cadastrado(s), ${updated} atualizado(s)${
+          deactivatedSoldiers > 0 ? `, ${deactivatedSoldiers} soldado(s) removido(s)` : ''
+        }.`,
       });
     } catch (err) {
       onActionError(err);
@@ -294,7 +300,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
 
       if (rawNorm) {
         const progressiveScore = scoreProgressivePersonnelMatch(p, parsedQuery);
-        if (progressiveScore !== null) {
+        if (progressiveScore > 0) {
           matched.push({ person: p, score: progressiveScore });
         } else if (
           rawNorm.length >= 2 &&
@@ -309,11 +315,10 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
 
     if (rawNorm) {
       matched.sort(
-        (a, b) =>
-          a.score - b.score ||
-          a.person.warName.localeCompare(b.person.warName, 'pt-BR') ||
-          a.person.fullName.localeCompare(b.person.fullName, 'pt-BR')
+        (a, b) => b.score - a.score || comparePersonnelBySeniority(a.person, b.person)
       );
+    } else {
+      matched.sort((a, b) => comparePersonnelBySeniority(a.person, b.person));
     }
 
     return matched.map((m) => m.person);
@@ -567,6 +572,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
             <table className="w-full border-collapse text-left">
               <thead>
                 <tr className="bg-[#161D1A] text-[#F1F5F3] border-b border-[#28352F] text-xs">
+                  <th className="px-3 py-3 font-semibold w-14">Ant.</th>
                   <th className="px-4 py-3 font-semibold">Graduação</th>
                   <th className="px-4 py-3 font-semibold">Nome de Guerra</th>
                   <th className="px-4 py-3 font-semibold">Nome Completo</th>
@@ -581,6 +587,9 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                   const mode = p.scaleMode ?? 'both';
                   return (
                     <tr key={p.id} className="hover:bg-[#161D1A] transition-colors">
+                      <td className="px-3 py-3 font-mono text-xs text-[#6E7E76] tabular-nums whitespace-nowrap">
+                        {p.seniorityOrder ? `#${p.seniorityOrder}` : '—'}
+                      </td>
                       <td className="px-4 py-3 font-mono text-xs text-[#DFBE78] whitespace-nowrap">
                         {p.rank || '—'}
                       </td>

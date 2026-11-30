@@ -6,6 +6,7 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { AutoUpdateBanner } from './components/AutoUpdateBanner';
 import { DynamicMatrixView } from './components/DynamicMatrixView';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { GuesImportModal } from './components/GuesImportModal';
 import { Header, MobileBottomNav, type AppView } from './components/Header';
 import { HomeOverview } from './components/HomeOverview';
 import { OfflineIndicator } from './components/PWAInstallButton';
@@ -87,6 +88,7 @@ export default function App() {
     restoredApp?.currentAdmin ?? null
   );
   const [showAdminModal, setShowAdminModal] = useState(false);
+  const [showViewerGuesImport, setShowViewerGuesImport] = useState(false);
   const adminTokenRef = useRef<string | null>(null);
   adminTokenRef.current = adminToken;
 
@@ -157,7 +159,7 @@ export default function App() {
   }, [schedules, isCloudSynced]);
 
   // Real-time subscriptions to centralized personnel, missions, and calendar overrides
-  const isAdminSessionActive = activeView === 'admin' && Boolean(adminToken);
+  const isAdminSessionActive = Boolean(adminToken);
 
   useEffect(() => {
     setPersonnelLoaded(false);
@@ -227,23 +229,26 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', handleUnload);
   }, []);
 
-  // Leaving Admin Area to any viewer tab ALWAYS revokes the admin session per requirement #1
+  // Navigating between tabs preserves the active admin session (only exits on explicit "Sair" or closing the page)
   const handleNavigate = (target: AppView) => {
-    if (activeView === 'admin' && target !== 'admin') {
-      void terminateAdminSession();
-    }
     setActiveView(target);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleAdminButtonClick = () => {
-    if (activeView === 'admin' && adminToken) {
-      void terminateAdminSession();
-      setActiveView('home');
+  const handleOpenAdmin = () => {
+    if (adminToken) {
+      setActiveView('admin');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
-    // Always demand password before entering Admin Area
     setShowAdminModal(true);
+  };
+
+  const handleLogoutAdmin = () => {
+    void terminateAdminSession();
+    if (activeView === 'admin') {
+      setActiveView('home');
+    }
   };
 
   const handleOpenSchedule = (
@@ -269,8 +274,9 @@ export default function App() {
           <Header
             activeView={activeView}
             onNavigate={(v) => handleNavigate(v)}
-            isAdminActive={activeView === 'admin' && Boolean(adminToken)}
-            onAdminAction={handleAdminButtonClick}
+            isAdminAuthenticated={Boolean(adminToken)}
+            onOpenAdmin={handleOpenAdmin}
+            onLogoutAdmin={handleLogoutAdmin}
           />
 
           <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 pb-24 md:pb-12">
@@ -305,6 +311,8 @@ export default function App() {
                     onChangeViewMode={setViewMode}
                     focusedDate={focusedDate}
                     onChangeFocusedDate={setFocusedDate}
+                    isAdmin={isAdminSessionActive}
+                    onOpenGuesImport={() => setShowViewerGuesImport(true)}
                   />
                 )}
 
@@ -376,7 +384,8 @@ export default function App() {
           <MobileBottomNav
             activeView={activeView}
             onNavigate={(v) => handleNavigate(v)}
-            onAdminAction={handleAdminButtonClick}
+            isAdminAuthenticated={Boolean(adminToken)}
+            onOpenAdmin={handleOpenAdmin}
           />
 
           <AdminAuthModal
@@ -389,6 +398,25 @@ export default function App() {
               setActiveView('admin');
             }}
           />
+
+          {adminToken && (
+            <GuesImportModal
+              isOpen={showViewerGuesImport}
+              onClose={() => setShowViewerGuesImport(false)}
+              adminToken={adminToken}
+              isCloudSynced={isCloudSynced}
+              schedules={schedules}
+              entriesBySchedule={entriesBySchedule}
+              personnel={personnel}
+              onImported={({ year, month0 }) => {
+                const firstOfImportedMonth = `${year}-${String(month0 + 1).padStart(2, '0')}-01`;
+                setFocusedDate(firstOfImportedMonth);
+              }}
+              onActionError={() => {
+                // Errors are surfaced inside GuesImportModal
+              }}
+            />
+          )}
 
           <OfflineIndicator />
           <AutoUpdateBanner />

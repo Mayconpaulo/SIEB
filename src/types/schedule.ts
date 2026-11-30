@@ -64,6 +64,7 @@ export interface PersonnelProfile {
   company: string;
   normalizedKey: string;
   active: boolean;
+  seniorityOrder?: number; // 1-based official battalion seniority order (antiguidade)
   scaleMode?: PersonnelScaleMode; // Defaults to 'both' when omitted on legacy records
   blockedPeriods?: BlockedPeriod[]; // Specific date intervals where soldier cannot pull duty
   createdAt?: string;
@@ -226,9 +227,6 @@ export const MILITARY_RANKS = [
   '2º Sgt',
   '3º Sgt',
   'Cb',
-  'Sd EP',
-  'Sd EV',
-  'Sd',
 ] as const;
 
 // Validation constants synchronized with firebase-blueprint.json & firestore.rules

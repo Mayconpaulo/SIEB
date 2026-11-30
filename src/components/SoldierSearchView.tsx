@@ -63,7 +63,8 @@ export const SoldierSearchView: React.FC<SoldierSearchViewProps> = ({
         if (onlyUpcoming && entry.date < todayIso) continue;
         for (const col of schedule.columns) {
           const val = (entry.assignments[col.id] ?? '').trim();
-          if (val && normalizeText(val).includes(normalized)) {
+          const parsedVal = parseDutyCell(val);
+          if (val && !parsedVal.isNoService && normalizeText(val).includes(normalized)) {
             results.push({
               scheduleId: schedule.id,
               scheduleName: schedule.name,

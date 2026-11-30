@@ -1,3 +1,4 @@
+import { lookupOfficialSeniorityOrder } from '../data/battalionPersonnel';
 import { getDayOfWeekPt } from '../data/initialSchedules';
 import type {
   ActiveEventCode,
@@ -61,6 +62,20 @@ export function normalizeRankLabel(rawRank: string): string {
   return trimmed.slice(0, 40);
 }
 
+/** Returns true for Sd / Sd EP / Sd EV ranks (excluded from active battalion roster: Cabos and above only) */
+export function isEnlistedSoldierRank(rank: string): boolean {
+  const norm = normalizeRankLabel(rank);
+  return norm === 'Sd' || norm === 'Sd EP' || norm === 'Sd EV';
+}
+
+/** Sentinel value marking a day/column with no duty assigned to 1º BI Mec (Es) */
+export const NO_SERVICE_MARKER = 'X';
+
+export function isNoServiceMarker(raw: string): boolean {
+  const trimmed = raw.trim().toUpperCase();
+  return trimmed === 'X';
+}
+
 /**
  * Parses a raw schedule cell string (e.g. "3º Sargento Paulo Silva" or "3º Sgt PAULO SILVA")
  * into structured rank, fullName, and warName.
@@ -71,6 +86,10 @@ export function parseMilitaryInput(rawInput: string): {
   warName: string;
   normalizedKey: string;
 } | null {
+  if (isNoServiceMarker(rawInput)) {
+    return null;
+  }
+
   const cleaned = rawInput
     .replace(/^\*+\s*/, '')
     .replace(/\s+/g, ' ')
@@ -112,6 +131,7 @@ export function parseMilitaryInput(rawInput: string): {
 
 export interface ParsedDutyCell {
   raw: string;
+  isNoService: boolean;
   isSwap: boolean;
   /** Militar originalmente escalado (em cuja escala e folga o serviço CONTA) */
   scheduledLabel: string;
@@ -129,6 +149,7 @@ export function formatDutyCell(scheduledLabel: string, substituteLabel?: string 
   const sched = scheduledLabel.trim();
   const sub = (substituteLabel ?? '').trim();
   if (!sched) return '';
+  if (isNoServiceMarker(sched)) return NO_SERVICE_MARKER;
   if (!sub || normalizeMilitaryText(sub) === normalizeMilitaryText(sched)) {
     return sched;
   }
@@ -138,15 +159,29 @@ export function formatDutyCell(scheduledLabel: string, substituteLabel?: string 
 /**
  * Parses a schedule cell value into scheduled soldier + optional substitute (troca).
  * Supports:
+ * - "X" (Dia bloqueado / sem serviço do 1º BI Mec (Es))
  * - "3º Sgt PAULO SILVA [TROCA: 3º Sgt DA FONTE FONSECA]"
  * - "3º Sgt PAULO SILVA ⇄ 3º Sgt DA FONTE FONSECA"
  * - Legacy "TITULAR (SUBSTITUTO)"
  */
 export function parseDutyCell(rawCell: string): ParsedDutyCell {
   const trimmed = rawCell.trim();
+  if (isNoServiceMarker(trimmed)) {
+    return {
+      raw: NO_SERVICE_MARKER,
+      isNoService: true,
+      isSwap: false,
+      scheduledLabel: '',
+      substituteLabel: null,
+      scheduledPerson: null,
+      substitutePerson: null,
+    };
+  }
+
   if (!trimmed || trimmed === '—' || trimmed === '-') {
     return {
       raw: trimmed,
+      isNoService: false,
       isSwap: false,
       scheduledLabel: '',
       substituteLabel: null,
@@ -162,6 +197,7 @@ export function parseDutyCell(rawCell: string): ParsedDutyCell {
     const substituteLabel = trocaMatch[2].trim();
     return {
       raw: trimmed,
+      isNoService: false,
       isSwap: Boolean(substituteLabel),
       scheduledLabel,
       substituteLabel: substituteLabel || null,
@@ -177,6 +213,7 @@ export function parseDutyCell(rawCell: string): ParsedDutyCell {
     const substituteLabel = arrowMatch[2].trim();
     return {
       raw: trimmed,
+      isNoService: false,
       isSwap: Boolean(substituteLabel),
       scheduledLabel,
       substituteLabel: substituteLabel || null,
@@ -197,6 +234,7 @@ export function parseDutyCell(rawCell: string): ParsedDutyCell {
       substitutePerson?.normalizedKey !== scheduledPerson?.normalizedKey;
     return {
       raw: trimmed,
+      isNoService: false,
       isSwap: isRealSub,
       scheduledLabel,
       substituteLabel: isRealSub ? subClean : null,
@@ -208,6 +246,7 @@ export function parseDutyCell(rawCell: string): ParsedDutyCell {
   const single = parseMilitaryInput(trimmed);
   return {
     raw: trimmed,
+    isNoService: false,
     isSwap: false,
     scheduledLabel: trimmed,
     substituteLabel: null,
@@ -277,7 +316,32 @@ export function getRankOrder(rank: string): number {
   return RANK_ORDER[rank] ?? 99;
 }
 
-/** Sorts military ranks in official hierarchy order (Cel -> Sd EV), then alphabetically */
+/** Resolves the official 1-based military seniority order (antiguidade) for a person */
+export function getEffectiveSeniorityOrder(
+  person: Pick<PersonnelProfile, 'fullName' | 'warName' | 'rank' | 'seniorityOrder'>
+): number | undefined {
+  return lookupOfficialSeniorityOrder(person);
+}
+
+/**
+ * Sorts personnel in strict official military seniority order (antiguidade):
+ * 1) Higher rank precedes lower rank (Ten Cel -> Maj -> Cap -> 1º Ten -> 2º Ten -> Subten -> 1º Sgt -> 2º Sgt -> 3º Sgt -> Cb)
+ * 2) Exact official seniority ORD from Ctr Efetivo (1..253)
+ * 3) Alphabetical fallback for newly added personnel outside the base roster
+ */
+export function comparePersonnelBySeniority(a: PersonnelProfile, b: PersonnelProfile): number {
+  const rankDiff = getRankOrder(a.rank) - getRankOrder(b.rank);
+  if (rankDiff !== 0) return rankDiff;
+  const ordA = lookupOfficialSeniorityOrder(a) ?? Number.MAX_SAFE_INTEGER;
+  const ordB = lookupOfficialSeniorityOrder(b) ?? Number.MAX_SAFE_INTEGER;
+  if (ordA !== ordB) return ordA - ordB;
+  return (
+    a.warName.localeCompare(b.warName, 'pt-BR') ||
+    a.fullName.localeCompare(b.fullName, 'pt-BR')
+  );
+}
+
+/** Sorts military ranks in official hierarchy order (Cel -> Cb), then alphabetically */
 export function sortMilitaryRanks(ranks: string[]): string[] {
   return [...ranks].sort((a, b) => {
     const oa = getRankOrder(a);
@@ -294,8 +358,6 @@ export type MatrixSheetId =
   | '2_sgt'
   | '3_sgt'
   | 'cb'
-  | 'sd'
-  | 'sd_ev'
   | 'all';
 
 export interface MatrixRankSheetDef {
@@ -343,18 +405,6 @@ export const MATRIX_RANK_SHEETS: readonly MatrixRankSheetDef[] = [
     ranks: ['Cb'],
   },
   {
-    id: 'sd',
-    tabLabel: 'Soldado',
-    title: 'Soldados',
-    ranks: ['Sd', 'Sd EP'],
-  },
-  {
-    id: 'sd_ev',
-    tabLabel: 'EV',
-    title: 'Soldados EV',
-    ranks: ['Sd EV'],
-  },
-  {
     id: 'all',
     tabLabel: 'Geral',
     title: 'Geral',
@@ -366,6 +416,39 @@ export function matchesMatrixSheet(rank: string, sheet: MatrixRankSheetDef): boo
   if (!sheet.ranks) return true;
   const normalized = normalizeRankLabel(rank);
   return sheet.ranks.includes(rank) || (Boolean(normalized) && sheet.ranks.includes(normalized));
+}
+
+/**
+ * Infers the typical ranks competing for a given schedule model.
+ * Used for Admin's "Planilha de Folga por Serviço/Escala" and multi-assign filters.
+ */
+export function getEligibleRanksForSchedule(schedule: ScheduleModel): readonly string[] | null {
+  const id = schedule.id.toLowerCase();
+  const normName = normalizeMilitaryText(`${schedule.name} ${schedule.shortCode}`);
+  if (id === 'auxiliares-supervisores' || normName.includes('SUPERVISOR')) {
+    return ['Maj', 'Cap', '1º Ten'];
+  }
+  if (
+    id === 'oficiais-comandantes' ||
+    (normName.includes('OFICIA') && !normName.includes('ADJUNTO'))
+  ) {
+    return ['1º Ten', '2º Ten', 'Asp Of'];
+  }
+  if (id === 'adjuntos-oficial-dia' || normName.includes('ADJUNTO')) {
+    return ['Subten', '1º Sgt', '2º Sgt'];
+  }
+  if (id === 'comandantes-guarda-seguranca' || normName.includes('COMANDANTES DA GUARDA')) {
+    return ['3º Sgt'];
+  }
+  if (id === 'cabos-guarda-seguranca' || normName.includes('CABO')) {
+    return ['Cb'];
+  }
+  if (/\b1[º°O]?\s*(?:SGT|SARGENTO)\b/.test(normName)) return ['1º Sgt'];
+  if (/\b2[º°O]?\s*(?:SGT|SARGENTO)\b/.test(normName)) return ['2º Sgt'];
+  if (/\b3[º°O]?\s*(?:SGT|SARGENTO)\b/.test(normName)) return ['3º Sgt'];
+  if (/\bSARGENTO\b|\bSGT\b/.test(normName)) return ['1º Sgt', '2º Sgt', '3º Sgt'];
+  if (/\bTENENTE\b|\bTEN\b/.test(normName)) return ['1º Ten', '2º Ten'];
+  return null;
 }
 
 /**
@@ -577,10 +660,12 @@ export function searchPersonnelSuggestions(
   const includeInactive = options?.includeInactive ?? false;
   const limit = options?.limit ?? 120;
 
-  const pool = includeInactive ? personnel : personnel.filter((p) => p.active);
+  const pool = (includeInactive ? personnel : personnel.filter((p) => p.active)).filter(
+    (p) => !isEnlistedSoldierRank(p.rank)
+  );
   const rawTrimmed = query.trim();
   if (!rawTrimmed) {
-    return pool.slice(0, limit);
+    return [...pool].sort(comparePersonnelBySeniority).slice(0, limit);
   }
 
   const parsed = parseProgressiveSearchQuery(rawTrimmed);
@@ -603,12 +688,7 @@ export function searchPersonnelSuggestions(
     }
   }
 
-  scored.sort(
-    (a, b) =>
-      b.score - a.score ||
-      a.person.warName.localeCompare(b.person.warName, 'pt-BR') ||
-      a.person.fullName.localeCompare(b.person.fullName, 'pt-BR')
-  );
+  scored.sort((a, b) => b.score - a.score || comparePersonnelBySeniority(a.person, b.person));
 
   return scored.slice(0, limit).map((s) => s.person);
 }
@@ -630,6 +710,7 @@ export function buildImportMergePlan(
     const rank = normalizeRankLabel(raw.rank.trim());
     const company = raw.company.trim();
 
+    if (isEnlistedSoldierRank(rank)) continue;
     if (fullName.length < 2 && warName.length < 2) continue;
     const normalizedKey = buildNormalizedKey(warName, fullName);
     const batchUniqueKey = `${normalizeMilitaryText(rank)}|${buildNormalizedKey(fullName || warName)}|${normalizedKey}`;
@@ -869,6 +950,11 @@ export interface MatrixFilterOptions {
   rankGroup?: readonly string[] | null;
   companyFilter?: string;
   includeInactive?: boolean;
+  /** Filter matrix strictly to a specific duty schedule (and optionally one service column inside it) */
+  scheduleFilter?: {
+    scheduleId: string;
+    columnId?: string;
+  };
 }
 
 export interface DynamicMatrixResult {
@@ -936,6 +1022,13 @@ export function buildDynamicMatrix(params: {
   // Map<personId, Map<dateIso, MatrixDayEvent[]>>
   const eventsByPerson = new Map<string, Map<string, MatrixDayEvent[]>>();
   const lastDutyBeforePeriodByPerson = new Map<string, string>();
+  const everAssignedInTargetSchedule = new Set<string>();
+
+  const targetScheduleId = filters?.scheduleFilter?.scheduleId ?? null;
+  const targetColumnId =
+    filters?.scheduleFilter?.columnId && filters.scheduleFilter.columnId !== 'all'
+      ? filters.scheduleFilter.columnId
+      : null;
 
   const ensureEvents = (personId: string, date: string): MatrixDayEvent[] => {
     let byDate = eventsByPerson.get(personId);
@@ -953,24 +1046,33 @@ export function buildDynamicMatrix(params: {
 
   // Source A: Official Duty Schedules (P = Black Scale, V = Red Scale)
   for (const schedule of schedules) {
+    if (targetScheduleId && schedule.id !== targetScheduleId) continue;
+
     const colLabelById = new Map(schedule.columns.map((c) => [c.id, c.label]));
     const entries = entriesBySchedule[schedule.id] ?? [];
 
     for (const entry of entries) {
       const inRange = dateSet.has(entry.date);
       const isBeforeRange = Boolean(startDate) && entry.date < startDate;
-      if (!inRange && !isBeforeRange) continue;
 
       const override = calendarDays?.[entry.date];
       const effectiveIsRed = override ? override.isRedScale : entry.isRedScale;
       const code: 'P' | 'V' = effectiveIsRed ? 'V' : 'P';
 
       for (const [colId, rawVal] of Object.entries(entry.assignments)) {
+        if (targetColumnId && colId !== targetColumnId) continue;
+
         const mention = extractMilitaryMentionsFromCell(String(rawVal ?? ''));
         if (!mention.effective) continue;
 
         const matched = findMatchingPersonnel(mention.effective, personnel);
         if (!matched) continue;
+
+        if (targetScheduleId) {
+          everAssignedInTargetSchedule.add(matched.id);
+        }
+
+        if (!inRange && !isBeforeRange) continue;
 
         if (isBeforeRange) {
           const prev = lastDutyBeforePeriodByPerson.get(matched.id);
@@ -1033,13 +1135,14 @@ export function buildDynamicMatrix(params: {
     }
   }
 
-  // Collect available rank & company filters from all personnel
+  // Collect available rank & company filters from eligible personnel (Cabos and above)
+  const eligibleBasePersonnel = personnel.filter((p) => !isEnlistedSoldierRank(p.rank));
   const availableRanks = sortMilitaryRanks(
-    Array.from(new Set(personnel.map((p) => p.rank.trim()).filter(Boolean)))
+    Array.from(new Set(eligibleBasePersonnel.map((p) => p.rank.trim()).filter(Boolean)))
   );
 
   const availableCompanies = Array.from(
-    new Set(personnel.map((p) => p.company.trim()).filter(Boolean))
+    new Set(eligibleBasePersonnel.map((p) => p.company.trim()).filter(Boolean))
   ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
 
   // 2. Filter personnel rows (keep inactive personnel ONLY if includeInactive OR they have historical records in this period)
@@ -1051,11 +1154,35 @@ export function buildDynamicMatrix(params: {
   const companyFilter = filters?.companyFilter ?? 'all';
   const includeInactive = filters?.includeInactive ?? false;
 
-  const filteredPersonnel = personnel.filter((person) => {
+  const targetScheduleObj = targetScheduleId
+    ? schedules.find((s) => s.id === targetScheduleId) ?? null
+    : null;
+  const scheduleInferredRanks = targetScheduleObj
+    ? getEligibleRanksForSchedule(targetScheduleObj)
+    : null;
+
+  const filteredPersonnel = eligibleBasePersonnel.filter((person) => {
     const hasHistoryInPeriod = (eventsByPerson.get(person.id)?.size ?? 0) > 0;
     if (!person.active && !includeInactive && !hasHistoryInPeriod) {
       return false;
     }
+
+    if (targetScheduleId) {
+      const assignedHere = everAssignedInTargetSchedule.has(person.id);
+      if (!assignedHere) {
+        if (scheduleInferredRanks && scheduleInferredRanks.length > 0) {
+          const normRank = normalizeRankLabel(person.rank);
+          const rankMatches =
+            scheduleInferredRanks.includes(person.rank) ||
+            (Boolean(normRank) && scheduleInferredRanks.includes(normRank));
+          if (!rankMatches) return false;
+        } else if (everAssignedInTargetSchedule.size > 0) {
+          // For mixed/custom schedules that already have assigned personnel, focus on them
+          return false;
+        }
+      }
+    }
+
     if (rankGroup && rankGroup.length > 0) {
       const normRank = normalizeRankLabel(person.rank);
       if (!rankGroup.includes(person.rank) && !(normRank && rankGroup.includes(normRank))) {
@@ -1069,8 +1196,8 @@ export function buildDynamicMatrix(params: {
       return false;
     }
     if (queryNorm && parsedSearch) {
-      const progressive = scoreProgressivePersonnelMatch(person, parsedSearch);
-      if (progressive === null) {
+      const progressive = scoreProgressivePersonnelMatch(person, parsedSearch, true);
+      if (progressive === 0) {
         if (
           queryNorm.length < 2 ||
           !normalizeMilitaryText(person.company).includes(queryNorm)
@@ -1082,13 +1209,8 @@ export function buildDynamicMatrix(params: {
     return true;
   });
 
-  // Sort by military rank hierarchy first, then alphabetically by warName and fullName
-  filteredPersonnel.sort(
-    (a, b) =>
-      getRankOrder(a.rank) - getRankOrder(b.rank) ||
-      a.warName.localeCompare(b.warName, 'pt-BR') ||
-      a.fullName.localeCompare(b.fullName, 'pt-BR')
-  );
+  // Sort strictly by official military seniority order (antiguidade)
+  filteredPersonnel.sort(comparePersonnelBySeniority);
 
   // 3. Build row cells + automatic sequential folga counters (1, 2, 3...) + individual calculations
   const rows: MatrixPersonnelRow[] = filteredPersonnel.map((person) => {
@@ -1253,7 +1375,9 @@ export function computeRestOrderCandidates(params: {
   } = params;
 
   const excludeSet = new Set(excludeIds);
-  const activePool = personnel.filter((p) => p.active && !excludeSet.has(p.id));
+  const activePool = personnel.filter(
+    (p) => p.active && !excludeSet.has(p.id) && !isEnlistedSoldierRank(p.rank)
+  );
 
   // Track historical duty stats strictly before targetDate + same-day conflicts
   const lastSameScaleDateByPerson = new Map<string, string>();
@@ -1392,10 +1516,7 @@ export function computeRestOrderCandidates(params: {
     const anyB = b.lastAnyDutyDate ?? '';
     if (anyA !== anyB) return anyA.localeCompare(anyB);
 
-    return (
-      a.person.warName.localeCompare(b.person.warName, 'pt-BR') ||
-      a.person.fullName.localeCompare(b.person.fullName, 'pt-BR')
-    );
+    return comparePersonnelBySeniority(a.person, b.person);
   });
 
   return matchedEntries.map((e) => e.candidate);
@@ -1410,12 +1531,10 @@ export function inferRankFilterFromScheduleContext(
   if (!norm) return 'all';
 
   const hints: { pattern: RegExp; rank: string }[] = [
-    { pattern: /\b3[º°O]?\s*(?:SGT|SARGENTO)\b/, rank: '3º Sgt' },
+    { pattern: /\b3[º°O]?\s*(?:SGT|SARGENTO)\b|COMANDANTES DA GUARDA|CMT GDA|CMT G SEG/, rank: '3º Sgt' },
     { pattern: /\b2[º°O]?\s*(?:SGT|SARGENTO)\b/, rank: '2º Sgt' },
     { pattern: /\b1[º°O]?\s*(?:SGT|SARGENTO)\b/, rank: '1º Sgt' },
     { pattern: /\bCABO\b|\bCB\b/, rank: 'Cb' },
-    { pattern: /\bSD\s+EV\b|\bSOLDADO\s+EV\b/, rank: 'Sd EV' },
-    { pattern: /\bSOLDADO\b|\bSD\b/, rank: 'Sd' },
   ];
 
   for (const { pattern, rank } of hints) {

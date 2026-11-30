@@ -1,7 +1,8 @@
 import React from 'react';
 import { motion } from 'motion/react';
-import { ArrowRight, CalendarDays, Search, Table2 } from 'lucide-react';
-import { formatFullDatePt, formatShortDatePt } from '../data/initialSchedules';
+import { CalendarDays, Search, Table2 } from 'lucide-react';
+import { formatFullDatePt } from '../data/initialSchedules';
+import { isNoServiceMarker } from '../lib/matrixEngine';
 import { STAGGER_CONTAINER, STAGGER_ITEM } from '../lib/motion';
 import type { ScheduleEntry, ScheduleModel } from '../types/schedule';
 import {
@@ -36,12 +37,7 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
     onOpenSearch(quickQuery.trim());
   };
 
-  const totalEntriesCount = schedules.reduce(
-    (sum, s) => sum + (entriesBySchedule[s.id]?.length ?? 0),
-    0
-  );
-
-  // Determine the best reference date to show in "Serviço do Dia" (Today if present, else closest date)
+  // Determine the best reference date to show in "Serviço de Hoje" (Today if present, else closest date)
   const findReferenceEntry = (
     scheduleId: string
   ): { entry: ScheduleEntry | null; isToday: boolean } => {
@@ -55,10 +51,10 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
   };
 
   return (
-    <div className="space-y-10">
+    <div className="space-y-8">
       {/* Page Title & Quick Search Strip */}
-      <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-8 border-b border-[#1F2924]">
-        <div className="space-y-3 max-w-2xl">
+      <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-7 border-b border-[#1F2924]">
+        <div className="space-y-2.5 max-w-2xl">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#A4B3AB]">
             <span className="text-[#DFBE78] font-medium">Central de Consulta</span>
             <span aria-hidden="true" className="text-[#374840]">·</span>
@@ -68,7 +64,7 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
               {schedules.length} {schedules.length === 1 ? 'escala ativa' : 'escalas ativas'}
             </span>
           </div>
-          <div className="space-y-1.5">
+          <div className="space-y-1">
             <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-[#F1F5F3]">
               SIEB
             </h1>
@@ -94,7 +90,7 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
         </div>
       </section>
 
-      {/* Today's Duty Roster (Serviço de Hoje) */}
+      {/* Today's Duty Roster (Serviço de Hoje) with direct "Ver dia" and "Abrir tabela" actions */}
       <section aria-labelledby="today-roster-heading" className="space-y-4">
         <div className="flex flex-wrap items-baseline justify-between gap-3">
           <div>
@@ -108,14 +104,6 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
               {formatFullDatePt(todayIso)}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => schedules[0] && onOpenSchedule(schedules[0].id, 'daily', todayIso)}
-            className="text-sm font-medium text-[#DFBE78] hover:text-[#F1F5F3] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <span>Abrir modo diário</span>
-            <ArrowRight className="w-4 h-4" />
-          </button>
         </div>
 
         {loading ? (
@@ -145,8 +133,9 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
                       col,
                       value: (entry.assignments[col.id] ?? '').trim(),
                     }))
-                    .filter((item) => item.value.length > 0)
+                    .filter((item) => item.value.length > 0 && !isNoServiceMarker(item.value))
                 : [];
+              const targetDate = entry?.date || todayIso;
 
               return (
                 <motion.div
@@ -154,7 +143,7 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
                   variants={STAGGER_ITEM}
                   className="btl-card overflow-hidden flex flex-col"
                 >
-                  <div className="px-5 py-4 bg-[#161D1A] border-b border-[#1F2924] flex items-center justify-between gap-4">
+                  <div className="px-5 py-4 bg-[#161D1A] border-b border-[#1F2924] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="min-w-0">
                       <h3 className="font-display text-sm sm:text-base font-semibold text-[#F1F5F3] truncate">
                         {schedule.name}
@@ -181,13 +170,25 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
                         )}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onOpenSchedule(schedule.id, 'daily', entry?.date || todayIso)}
-                      className="text-xs font-medium text-[#DFBE78] hover:text-[#F1F5F3] underline underline-offset-4 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
-                    >
-                      Ver dia
-                    </button>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onOpenSchedule(schedule.id, 'daily', targetDate)}
+                        className="btl-btn btl-btn-secondary min-h-[34px] px-3 py-1 text-xs"
+                      >
+                        <CalendarDays className="w-3.5 h-3.5 text-[#DFBE78]" />
+                        <span>Ver dia</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenSchedule(schedule.id, 'table', targetDate)}
+                        className="btl-btn btl-btn-primary min-h-[34px] px-3 py-1 text-xs"
+                      >
+                        <Table2 className="w-3.5 h-3.5" />
+                        <span>Abrir tabela</span>
+                      </button>
+                    </div>
                   </div>
 
                   <div className="p-5 flex-1">
@@ -230,93 +231,6 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
             })}
           </motion.div>
         )}
-      </section>
-
-      {/* All Registered Schedules Directory (Modular — scales to 6+ models automatically) */}
-      <section aria-labelledby="all-schedules-heading" className="space-y-4">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <div>
-            <h2
-              id="all-schedules-heading"
-              className="font-display text-lg sm:text-xl font-semibold tracking-tight text-[#F1F5F3]"
-            >
-              Escalas Disponíveis
-            </h2>
-            <p className="text-xs text-[#A4B3AB] mt-0.5 tabular-nums">
-              {schedules.length}{' '}
-              {schedules.length === 1 ? 'modelo cadastrado' : 'modelos cadastrados'} ·{' '}
-              {totalEntriesCount} dias registrados no sistema
-            </p>
-          </div>
-        </div>
-
-        <motion.div
-          variants={STAGGER_CONTAINER}
-          initial="hidden"
-          animate="show"
-          className="grid grid-cols-1 md:grid-cols-2 gap-5"
-        >
-          {schedules.map((schedule, idx) => {
-            const entries = entriesBySchedule[schedule.id] ?? [];
-            const firstDate = entries[0]?.date;
-            const lastDate = entries[entries.length - 1]?.date;
-            const periodLabel =
-              firstDate && lastDate
-                ? `${formatShortDatePt(firstDate)} – ${formatShortDatePt(lastDate)}`
-                : 'Sem período';
-
-            return (
-              <motion.article
-                key={schedule.id}
-                variants={STAGGER_ITEM}
-                className="btl-home-card p-6 flex flex-col justify-between gap-5"
-              >
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#A4B3AB] font-mono tabular-nums">
-                    <span className="text-[#DFBE78] font-semibold">
-                      {String(idx + 1).padStart(2, '0')}
-                    </span>
-                    <span aria-hidden="true" className="text-[#374840]">·</span>
-                    <span>{schedule.columns.length} funções</span>
-                    <span aria-hidden="true" className="text-[#374840]">·</span>
-                    <span>{entries.length} dias</span>
-                    <span aria-hidden="true" className="text-[#374840]">·</span>
-                    <span>{periodLabel}</span>
-                  </div>
-
-                  <h3 className="font-display text-base sm:text-lg font-semibold text-[#F1F5F3]">
-                    {schedule.name}
-                  </h3>
-
-                  <div className="pt-3 border-t border-[#1F2924]">
-                    <p className="text-xs font-medium text-[#A4B3AB] leading-relaxed">
-                      {schedule.columns.map((c) => c.label).join(' · ')}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => onOpenSchedule(schedule.id, 'table')}
-                    className="btl-btn btl-btn-primary text-sm"
-                  >
-                    <Table2 className="w-4 h-4" />
-                    <span>Abrir tabela</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenSchedule(schedule.id, 'daily', todayIso)}
-                    className="btl-btn btl-btn-secondary text-sm"
-                  >
-                    <CalendarDays className="w-4 h-4 text-[#DFBE78]" />
-                    <span>Modo diário</span>
-                  </button>
-                </div>
-              </motion.article>
-            );
-          })}
-        </motion.div>
       </section>
 
       <DutySwapDetailModal detail={swapDetail} onClose={() => setSwapDetail(null)} />

@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   onSnapshot,
   query,
   serverTimestamp,
@@ -12,7 +13,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { BATTALION_PERSONNEL } from '../data/battalionPersonnel';
+import { BATTALION_PERSONNEL, lookupOfficialSeniorityOrder } from '../data/battalionPersonnel';
 import {
   BLUEPRINT_LIMITS,
   SCALE_MODE_LABELS,
@@ -27,8 +28,10 @@ import {
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
   buildNormalizedKey,
+  comparePersonnelBySeniority,
   extractMilitaryMentionsFromCell,
   findMatchingPersonnel,
+  isEnlistedSoldierRank,
   normalizeRankLabel,
 } from './matrixEngine';
 import { verifyServerAdminToken } from './scheduleService';
@@ -55,32 +58,36 @@ function mergeWithBattalionBase(
   cloudList: PersonnelProfile[],
   isAdminMode: boolean
 ): PersonnelProfile[] {
-  const cloudIds = new Set(cloudList.map((p) => p.id));
-  const syncedEfvCount = cloudList.filter((p) => p.id.startsWith('efv_')).length;
+  const filteredCloud: PersonnelProfile[] = cloudList
+    .filter((p) => !isEnlistedSoldierRank(p.rank))
+    .map((p) => ({
+      ...p,
+      seniorityOrder: lookupOfficialSeniorityOrder(p),
+    }));
+
+  const cloudIds = new Set(filteredCloud.map((p) => p.id));
+  const syncedEfvCount = filteredCloud.filter((p) => p.id.startsWith('efv_')).length;
 
   // In public viewer mode (active-only query), once the battalion roster has been synced
   // to Firestore, trust Firestore as the authoritative source so deactivated profiles stay hidden.
   if (!isAdminMode && syncedEfvCount >= Math.floor(BATTALION_PERSONNEL.length * 0.8)) {
-    return cloudList;
+    filteredCloud.sort(comparePersonnelBySeniority);
+    return filteredCloud;
   }
 
-  const merged = [...cloudList];
+  const merged = [...filteredCloud];
   for (const basePerson of BATTALION_PERSONNEL) {
     if (cloudIds.has(basePerson.id)) continue;
     const matched = findMatchingPersonnel(
       { fullName: basePerson.fullName, warName: basePerson.warName, rank: basePerson.rank },
-      cloudList
+      filteredCloud
     );
     if (!matched) {
       merged.push(basePerson);
     }
   }
 
-  merged.sort(
-    (a, b) =>
-      a.warName.localeCompare(b.warName, 'pt-BR') ||
-      a.fullName.localeCompare(b.fullName, 'pt-BR')
-  );
+  merged.sort(comparePersonnelBySeniority);
   return merged;
 }
 
@@ -121,7 +128,7 @@ export function countPendingBattalionSync(personnel: PersonnelProfile[]): number
 export async function syncBattalionPersonnelToFirestore(
   adminToken: string,
   currentPersonnel: PersonnelProfile[]
-): Promise<{ created: number; updated: number }> {
+): Promise<{ created: number; updated: number; deactivatedSoldiers: number }> {
   await verifyServerAdminToken(adminToken);
 
   const cloudOnly = currentPersonnel.filter((p) => Boolean(p.createdAt));
@@ -129,7 +136,8 @@ export async function syncBattalionPersonnelToFirestore(
 
   type SyncOp =
     | { kind: 'create'; person: PersonnelProfile }
-    | { kind: 'update'; existing: PersonnelProfile; base: PersonnelProfile };
+    | { kind: 'update'; existing: PersonnelProfile; base: PersonnelProfile }
+    | { kind: 'deactivate'; id: string };
 
   const ops: SyncOp[] = [];
   const usedCloudIds = new Set<string>();
@@ -169,12 +177,26 @@ export async function syncBattalionPersonnelToFirestore(
     ops.push({ kind: 'create', person: base });
   }
 
+  // Soft-deactivate any legacy Sd / Sd EP / Sd EV records still marked active in Firestore
+  try {
+    const activeSnap = await getDocs(query(collection(db, 'personnel'), where('active', '==', true)));
+    for (const snap of activeSnap.docs) {
+      const rank = String(snap.data().rank ?? '');
+      if (isEnlistedSoldierRank(rank)) {
+        ops.push({ kind: 'deactivate', id: snap.id });
+      }
+    }
+  } catch {
+    // Non-fatal if query fails; UI already filters enlisted ranks
+  }
+
   if (ops.length === 0) {
-    return { created: 0, updated: 0 };
+    return { created: 0, updated: 0, deactivatedSoldiers: 0 };
   }
 
   let created = 0;
   let updated = 0;
+  let deactivatedSoldiers = 0;
 
   try {
     for (let i = 0; i < ops.length; i += 350) {
@@ -197,7 +219,7 @@ export async function syncBattalionPersonnelToFirestore(
             updatedAt: serverTimestamp(),
           });
           created += 1;
-        } else {
+        } else if (op.kind === 'update') {
           const { existing, base } = op;
           const nextFullName = (base.fullName || existing.fullName).slice(
             0,
@@ -221,6 +243,12 @@ export async function syncBattalionPersonnelToFirestore(
             updatedAt: serverTimestamp(),
           });
           updated += 1;
+        } else if (op.kind === 'deactivate') {
+          batch.update(doc(db, 'personnel', op.id), {
+            active: false,
+            updatedAt: serverTimestamp(),
+          });
+          deactivatedSoldiers += 1;
         }
       }
 
@@ -229,11 +257,10 @@ export async function syncBattalionPersonnelToFirestore(
           action: 'import_personnel',
           scheduleId: 'efetivo',
           scheduleName: 'Efetivo',
-          summary: `Relação oficial do batalhão sincronizada: ${created} cadastrado(s), ${updated} atualizado(s)`.slice(
-            0,
-            BLUEPRINT_LIMITS.MAX_SUMMARY_LEN
-          ),
-          details: 'Efetivo completo importado do SisBol (1º BI Mec Es) sem duplicações.',
+          summary: `Relação oficial do batalhão sincronizada: ${created} cadastrado(s), ${updated} atualizado(s)${
+            deactivatedSoldiers > 0 ? `, ${deactivatedSoldiers} Sd/EV removido(s)` : ''
+          }`.slice(0, BLUEPRINT_LIMITS.MAX_SUMMARY_LEN),
+          details: 'Efetivo de Cabos e acima sincronizado na ordem oficial de antiguidade.',
           actorLabel: 'Administrador',
           createdAt: serverTimestamp(),
         });
@@ -242,7 +269,7 @@ export async function syncBattalionPersonnelToFirestore(
       await batch.commit();
     }
 
-    return { created, updated };
+    return { created, updated, deactivatedSoldiers };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'personnel');
   }
@@ -538,6 +565,7 @@ export async function autoRegisterPersonnelFromScheduleCells(
   for (const raw of cellValues) {
     const { allMentions } = extractMilitaryMentionsFromCell(raw);
     for (const mention of allMentions) {
+      if (isEnlistedSoldierRank(mention.rank)) continue;
       const existing = findMatchingPersonnel(mention, runningPool);
       if (existing) continue;
 
