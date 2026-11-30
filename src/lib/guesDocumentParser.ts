@@ -142,27 +142,43 @@ function fixZeroInMonthText(text: string): string {
 
 export function isFirstBiMecUnit(text: string): boolean {
   const norm = normalizeMilitaryText(text);
-  return /1\s*[º°O]?\s*B\.?\s*I\.?\s*MEC\b/.test(norm) || /1\s*[º°O]?\s*BIMEC\b/.test(norm);
+  return (
+    /(?:^|[^0-9])1\s*[º°O]?\s*B\.?\s*I\.?\s*MEC\b/.test(norm) ||
+    /(?:^|[^0-9])1\s*[º°O]?\s*BIMEC\b/.test(norm)
+  );
 }
 
 function isKnownOtherOm(text: string): boolean {
   const norm = normalizeMilitaryText(text);
   return (
-    /(?:2|57)\s*[º°O]?\s*B\.?\s*I\.?\s*MTZ/.test(norm) ||
-    /15\s*[º°O]?\s*R\.?\s*C\.?\s*MEC/.test(norm) ||
-    /31\s*[º°O]?\s*G\.?\s*A\.?\s*C/.test(norm) ||
-    /25\s*[º°O]?\s*B\.?\s*LOG/.test(norm) ||
+    /(?:^|[^0-9])(?:2|57|11|12|32)\s*[º°O]?\s*B\.?\s*I\.?\s*MTZ/.test(norm) ||
+    /(?:^|[^0-9])15\s*[º°O]?\s*R\.?\s*C\.?\s*MEC/.test(norm) ||
+    /(?:^|[^0-9])31\s*[º°O]?\s*G\.?\s*A\.?\s*C/.test(norm) ||
+    /(?:^|[^0-9])25\s*[º°O]?\s*B\.?\s*LOG/.test(norm) ||
+    /(?:^|[^0-9])1\s*[º°O]?\s*B\.?\s*P\.?\s*E\b/.test(norm) ||
+    /(?:^|[^0-9])1\s*[º°O]?\s*B\.?\s*G\b/.test(norm) ||
     /\bB\s*ES\s*COM\b/.test(norm) ||
+    /\bB\s*MNT\b|\bPQ\s*R\s*MNT\b/.test(norm) ||
     /\bCMDO\s*GUES\b/.test(norm) ||
     /\bCMDO\s*\/\s*CIA\s*C\b/.test(norm) ||
-    /^CIA\s*C$/.test(norm) ||
-    /9\s*[º°O]?\s*PEL\s*PE/.test(norm) ||
+    /\bCIA\s*C\b/.test(norm) ||
+    /\bCIA\s*CMDO\b/.test(norm) ||
+    /\bBIA\s*C\b/.test(norm) ||
+    /(?:^|[^0-9])9\s*[º°O]?\s*PEL\s*PE/.test(norm) ||
+    /\bHGERJ\b/.test(norm) ||
     /^A\s+CARGO\s+D[OA]/.test(norm)
   );
 }
 
 function isAnyOmText(text: string): boolean {
   return isFirstBiMecUnit(text) || isKnownOtherOm(text);
+}
+
+function isWeekdayOnlyText(text: string): boolean {
+  const norm = normalizeMilitaryText(text).replace(/[.\-()]/g, '').trim();
+  return /^(?:SEG|TER|QUA|QUI|SEX|SAB|DOM|SEGUNDA|TERCA|QUARTA|QUINTA|SEXTA|SABADO|DOMINGO|2A|3A|4A|5A|6A|2ª|3ª|4ª|5ª|6ª)(?:\s*FEIRA)?$/.test(
+    norm
+  );
 }
 
 function formatDateIso(year: number, month0: number, day: number): string {
@@ -227,32 +243,79 @@ function detectMonthYear(
   return { year: now.getFullYear(), month0: now.getMonth(), detected: false };
 }
 
+/**
+ * Parses day tokens such as:
+ * - "14" or "1º"
+ * - "1 A 31"
+ * - "8, 15, 25 E 29"
+ * - Wrapped multi-line fragments like "1, 5, 9, 13," or "e 29" or "1 a 5, 10 e 12"
+ * Strictly rejects any token containing OM names, ranks, or EFETIVO text.
+ */
 function parseDaysListToken(token: string, maxDays: number): number[] {
-  const norm = normalizeMilitaryText(token);
+  let norm = normalizeMilitaryText(token)
+    // Normalize ordinal "1º" / "1°" only when NOT followed by military unit/rank keywords
+    .replace(/\b(\d{1,2})\s*[º°](?!\s*(?:BI|BIMEC|RC|GAC|PEL|SGT|TEN|BPE|BG|B\s*LOG|DE|BDA))/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!norm) return [];
+  // Reject immediately if it looks like an OM, rank, or efetivo phrase
+  if (isAnyOmText(norm) || looksLikeEfetivoText(norm) || /\b(?:SGT|TEN|CB|SD|MAJ|CAP|SUBTEN|ST|PEL|BI|RC|GAC|LOG|COM|CMDO|CIA|DE)\b/.test(norm)) {
+    return [];
+  }
+
+  // Strip leading/trailing list punctuation from line wraps ("1, 5, 9," or ", 13 e 17" or "e 29")
+  norm = norm
+    .replace(/^(?:[,;/]+|E\s+)+/i, '')
+    .replace(/(?:[,;/]+|\s+E)+$/i, '')
+    .trim();
+
+  if (!norm) return [];
+
+  // Only allow digits, spaces, commas, slashes, hyphens, "A" (range), and "E" (conjunction)
+  if (!/^[\d\s,/;\-AE]+$/.test(norm)) {
+    return [];
+  }
+
   const days = new Set<number>();
+  // Split into comma/semicolon/"E"/slash segments; each segment is either "N" or "N A M" or "N - M"
+  const segments = norm
+    .split(/\s*(?:,|;|\/|\bE\b)\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 
-  // Range "1 A 31"
-  const rangeMatch = norm.match(/^(\d{1,2})\s+A\s+(\d{1,2})$/);
-  if (rangeMatch) {
-    const a = Number(rangeMatch[1]);
-    const b = Number(rangeMatch[2]);
-    if (a >= 1 && b >= a && b <= 31) {
-      for (let d = a; d <= Math.min(b, maxDays); d++) days.add(d);
-      return [...days];
+  if (segments.length === 0) return [];
+
+  for (const seg of segments) {
+    const rangeMatch = seg.match(/^(\d{1,2})\s*(?:A|-)\s*(\d{1,2})$/);
+    if (rangeMatch) {
+      const a = Number(rangeMatch[1]);
+      const b = Number(rangeMatch[2]);
+      if (a >= 1 && b >= a && b <= 31) {
+        for (let d = a; d <= Math.min(b, maxDays); d++) days.add(d);
+        continue;
+      }
+      return [];
     }
+
+    if (/^\d{1,2}$/.test(seg)) {
+      const n = Number(seg);
+      if (n >= 1 && n <= maxDays) {
+        days.add(n);
+        continue;
+      }
+      if (n >= 1 && n <= 31) {
+        // Valid calendar day beyond this month's max (e.g. 31 in 30-day month) -> ignore safely
+        continue;
+      }
+      return [];
+    }
+
+    // Any unrecognized segment invalidates the token as a pure day list
+    return [];
   }
 
-  // List like "8, 15, 25 E 29" or "6, 12, 18, 24 E 30" or single "14"
-  if (/^\d{1,2}(?:\s*(?:,|E|\/)\s*\d{1,2})*$/.test(norm)) {
-    const matches = norm.match(/\d{1,2}/g) ?? [];
-    for (const m of matches) {
-      const n = Number(m);
-      if (n >= 1 && n <= maxDays) days.add(n);
-    }
-    return [...days].sort((a, b) => a - b);
-  }
-
-  return [];
+  return [...days].sort((a, b) => a - b);
 }
 
 /** Parses date range like "7 a 14 Dez 26" or "30 Nov a 7 Dez 26" or "28 Dez 26 a 4 Jan 27" into days within target (year, month0) */
@@ -269,7 +332,8 @@ function parseDateRangeIntoTargetMonthDays(
   const parseEndpoint = (part: string, fallbackMonth0: number, fallbackYear: number): Date | null => {
     const m = part
       .trim()
-      .match(new RegExp(`^(\\d{1,2})(?:\\s+${monthsRx})?(?:\\s+(20\\d{2}|\\d{2}))?$`));
+      .replace(/\b(\d{1,2})\s*[º°]/g, '$1')
+      .match(new RegExp(`^(\\d{1,2})(?:\\s+(?:DE\\s+)?${monthsRx})?(?:\\s+(?:DE\\s+)?(20\\d{2}|\\d{2}))?$`));
     if (!m) return null;
     const day = Number(m[1]);
     const mon = m[2] ? MONTH_MAP[m[2]] : fallbackMonth0;
@@ -370,7 +434,11 @@ function classifyCanonicalServiceKey(rawTitle: string): string {
 function isTableHeaderRow(cells: string[]): boolean {
   const joined = normalizeMilitaryText(cells.join(' '));
   return (
-    (/\bDIAS?\b/.test(joined) && (/\bOM\b/.test(joined) || /\bOF-DE-DIA\b/.test(joined) || /\bADJUNTO\b/.test(joined))) ||
+    (/\bDIAS?\b/.test(joined) &&
+      (/\bOM\b/.test(joined) ||
+        /\bOF[\s-]*DE[\s-]*DIA\b/.test(joined) ||
+        /\bADJUNTO\b/.test(joined) ||
+        /\bEFETIVO\b/.test(joined))) ||
     (/\bOM\b/.test(joined) && /\bNOME\b/.test(joined) && /\bDIAS?\b/.test(joined))
   );
 }
@@ -384,23 +452,39 @@ function isNoiseOrDocumentHeaderLine(line: string): boolean {
   if (norm.startsWith('GRUPAMENTO DE UNIDADES')) return true;
   if (norm === 'MOTORIZADA') return true;
   if (norm.startsWith('PREVISAO DA ESCALA')) return true;
+  if (/^PAGINA\s+\d+/.test(norm) || /^\d+\s*\/\s*\d+$/.test(norm)) return true;
   return false;
+}
+
+function isTitleContinuationLine(text: string): boolean {
+  const norm = normalizeMilitaryText(text);
+  if (!norm || norm.length > 48) return false;
+  if (isAnyOmText(norm) || isTableHeaderRow([norm]) || looksLikeEfetivoText(norm)) return false;
+  return (
+    /^\(?\s*REFORCO\s*\)?$/.test(norm) ||
+    /^\(?\s*SOBREAVISO\s*\)?$/.test(norm) ||
+    /^\(?\s*RESERVA\s*\)?$/.test(norm) ||
+    /^[–\-]\s*(?:1\s*[ªA]\s*DE|QG\s*GUES|CML|9\s*[ªA]\s*BDA)/.test(norm)
+  );
 }
 
 function isSectionTitleLine(text: string): boolean {
   const norm = normalizeMilitaryText(text);
   if (!norm || isNoiseOrDocumentHeaderLine(norm)) return false;
   if (norm.startsWith('OBS')) return false;
-  // Don't mistake a numbered data row or OM row or EFETIVO text for a section title
+  // Don't mistake a numbered data row, OM row, soldier name, weekday, or EFETIVO text for a section title
   if (/^\d{1,2}\b/.test(norm)) return false;
   if (isAnyOmText(norm)) return false;
-  if (/^1\s*\(UM\)/.test(norm)) return false;
+  if (isWeekdayOnlyText(norm)) return false;
+  if (looksLikeEfetivoText(norm)) return false;
   if (isTableHeaderRow([norm])) return false;
 
   return (
     norm.includes('SUPERIOR DE DIA') ||
     norm.includes('ADJ AO OF DIA') ||
+    norm.includes('ADJUNTO AO OF') ||
     norm.includes('PEL SEG') ||
+    norm.includes('G SEG') ||
     norm.includes('POLICIAL DE DIA') ||
     norm.includes('CARCERARIA') ||
     norm.includes('PADIOLEIRO') ||
@@ -409,8 +493,9 @@ function isSectionTitleLine(text: string): boolean {
     norm.includes('CORNETEIRO') ||
     // Generic fallback for any new uppercase service heading
     (text.length >= 6 &&
-      text.length <= 95 &&
+      text.length <= 105 &&
       !norm.includes('A CARGO DO') &&
+      !looksLikeSoldierName(text) &&
       /(?:SERVICO|ESCALA|REFORCO|OFICIAL|ADJUNTO|GUARDA|COMANDANTE|CMT|SARGENTO|CABO|MOTORISTA|PLANTAO|SOBRE\s*AVISO|DE\s+DIA)/.test(
         norm
       ))
@@ -420,9 +505,10 @@ function isSectionTitleLine(text: string): boolean {
 function looksLikeEfetivoText(text: string): boolean {
   const norm = normalizeMilitaryText(text);
   return (
-    /\d+\s*\((?:UM|UMA|DOIS|DUAS|TRES|QUATRO|CINCO)\)/.test(norm) ||
+    /\d+\s*\((?:UM|UMA|DOIS|DUAS|TRES|QUATRO|CINCO|SEIS|SETE|OITO|NOVE|DEZ)\)/.test(norm) ||
     /\b(?:MOTORISTA|SEGURANCA)\b/.test(norm) ||
-    (/\bSGT\b/.test(norm) && /\bCB\b/.test(norm))
+    (/\bSGT\b/.test(norm) && /\bCB\b/.test(norm)) ||
+    /\bTEN\b.*\b(?:MOT|SEG|SD|CB)\b/.test(norm)
   );
 }
 
@@ -436,11 +522,41 @@ interface PositionedChunk {
   text: string;
   xStart: number;
   xEnd: number;
+  fontSize?: number;
 }
 
 interface PositionedRow {
   y: number;
+  pageNum?: number;
   chunks: PositionedChunk[];
+}
+
+/**
+ * Splits a chunk that accidentally contains two adjacent OM labels (e.g. "57º BI Mtz (Es) 1º BI Mec (Es)")
+ * into separate positioned sub-chunks proportionally along [xStart, xEnd].
+ */
+const OM_TOKEN_REGEX =
+  /(?:(?:1|2|57|11|12|32)\s*[º°oO]?\s*B\.?\s*I\.?\s*(?:Mec|Mtz)(?:\s*\(Es\))?|15\s*[º°oO]?\s*R\.?\s*C\.?\s*Mec(?:\s*\(Es\))?|31\s*[º°oO]?\s*G\.?\s*A\.?\s*C(?:\s*\(Es\))?|25\s*[º°oO]?\s*B\.?\s*Log(?:\s*\(Es\))?|B\s*Es\s*Com|Cmdo\s*\/?\s*Cia\s*C|Cmdo\s*GUEs|9\s*[º°oO]?\s*Pel\s*PE|1\s*[º°oO]?\s*BPE|Cia\s*C\b)/gi;
+
+function splitMultiOmChunk(chunk: PositionedChunk): PositionedChunk[] {
+  const matches = Array.from(chunk.text.matchAll(OM_TOKEN_REGEX));
+  if (matches.length <= 1) return [chunk];
+
+  const totalLen = Math.max(1, chunk.text.length);
+  const totalWidth = Math.max(1, chunk.xEnd - chunk.xStart);
+  const parts: PositionedChunk[] = [];
+
+  for (let i = 0; i < matches.length; i++) {
+    const startIdx = i === 0 ? 0 : (matches[i].index ?? 0);
+    const endIdx = i + 1 < matches.length ? (matches[i + 1].index ?? totalLen) : totalLen;
+    const subText = chunk.text.slice(startIdx, endIdx).trim();
+    if (!subText) continue;
+    const xStart = chunk.xStart + (startIdx / totalLen) * totalWidth;
+    const xEnd = chunk.xStart + (endIdx / totalLen) * totalWidth;
+    parts.push({ text: subText, xStart, xEnd, fontSize: chunk.fontSize });
+  }
+
+  return parts.length > 0 ? parts : [chunk];
 }
 
 async function extractPdfPositionedRows(file: File): Promise<PositionedRow[]> {
@@ -458,6 +574,7 @@ async function extractPdfPositionedRows(file: File): Promise<PositionedRow[]> {
       x: number;
       y: number;
       width: number;
+      fontSize: number;
     }
 
     const runs: RawRun[] = [];
@@ -468,24 +585,29 @@ async function extractPdfPositionedRows(file: File): Promise<PositionedRow[]> {
       const transform = item.transform as number[];
       const x = Number(transform[4] ?? 0);
       const y = Number(transform[5] ?? 0);
-      const width = Number(item.width ?? str.length * 5);
-      runs.push({ str, x, y, width });
+      const fontSize =
+        Math.hypot(Number(transform[0] ?? 0), Number(transform[1] ?? 0)) ||
+        Math.abs(Number(transform[3] ?? 10)) ||
+        10;
+      const width = Number(item.width ?? str.length * fontSize * 0.5);
+      runs.push({ str, x, y, width, fontSize });
     }
 
-    // Group runs by visual row (y within 4.5pt)
+    // Group runs by visual row with tight font-size-aware vertical tolerance
     runs.sort((a, b) => b.y - a.y || a.x - b.x);
-    const pageRows: { y: number; runs: RawRun[] }[] = [];
+    const pageRows: { y: number; fontSize: number; runs: RawRun[] }[] = [];
 
     for (const run of runs) {
-      const existing = pageRows.find((r) => Math.abs(r.y - run.y) <= 4.5);
+      const yTol = Math.max(2.6, Math.min(4.0, run.fontSize * 0.36));
+      const existing = pageRows.find((r) => Math.abs(r.y - run.y) <= yTol);
       if (existing) {
         existing.runs.push(run);
       } else {
-        pageRows.push({ y: run.y, runs: [run] });
+        pageRows.push({ y: run.y, fontSize: run.fontSize, runs: [run] });
       }
     }
 
-    // Sort runs left-to-right and merge horizontally contiguous pieces into table cell chunks
+    // Sort runs left-to-right and merge only genuinely contiguous intra-cell pieces (never across table cell gaps)
     for (const row of pageRows) {
       row.runs.sort((a, b) => a.x - b.x);
       const chunks: PositionedChunk[] = [];
@@ -493,21 +615,31 @@ async function extractPdfPositionedRows(file: File): Promise<PositionedRow[]> {
       for (const run of row.runs) {
         const last = chunks[chunks.length - 1];
         const gap = last ? run.x - last.xEnd : Infinity;
-        if (last && gap <= 12) {
-          const needsSpace = gap > 1.5 && !last.text.endsWith(' ') && !run.str.startsWith(' ');
+        const refSize = last ? Math.max(last.fontSize ?? 10, run.fontSize) : run.fontSize;
+        const maxMergeGap = Math.max(3.0, Math.min(5.8, refSize * 0.52));
+
+        // Never merge a pure OM chunk with a second OM chunk even if tightly spaced
+        const wouldMergeTwoOms =
+          Boolean(last) && isAnyOmText(last.text) && isAnyOmText(run.str);
+
+        if (last && gap <= maxMergeGap && !wouldMergeTwoOms) {
+          const needsSpace = gap > 1.2 && !last.text.endsWith(' ') && !run.str.startsWith(' ');
           last.text = `${last.text}${needsSpace ? ' ' : ''}${run.str}`.replace(/\s+/g, ' ').trim();
           last.xEnd = Math.max(last.xEnd, run.x + run.width);
+          last.fontSize = refSize;
         } else {
           chunks.push({
             text: run.str.trim(),
             xStart: run.x,
             xEnd: run.x + run.width,
+            fontSize: run.fontSize,
           });
         }
       }
 
-      if (chunks.length > 0) {
-        allRows.push({ y: row.y, chunks });
+      const finalChunks = chunks.flatMap(splitMultiOmChunk);
+      if (finalChunks.length > 0) {
+        allRows.push({ y: row.y, pageNum, chunks: finalChunks });
       }
     }
   }
@@ -581,8 +713,6 @@ interface InternalSectionBucket {
   hasNamedSoldiers: boolean;
   unitDaysMap: Map<number, { rawSoldier?: string }>;
   allDaysSeen: Set<number>;
-  /** For multi-column table like SERVIÇO AO QG GUEs */
-  multiColCenters?: { ofDiaX: number; adjuntoX: number; guardaX: number };
 }
 
 function getOrCreateBucket(
@@ -604,6 +734,138 @@ function getOrCreateBucket(
   };
   buckets.set(canonicalKey, bucket);
   return bucket;
+}
+
+interface TableColumnLayout {
+  mode: 'standard' | 'om_first' | 'carceraria' | 'qg_gues_multi';
+  /** If a table is laid out two-up side-by-side (e.g. DIAS | OM | DIAS | OM), splitX separates left & right halves */
+  splitX?: number;
+  diasX?: number;
+  omX?: number;
+  nomeX?: number;
+  efetivoX?: number;
+  /** For qg_gues_multi */
+  diaX?: number;
+  semX?: number;
+  ofDiaX?: number;
+  adjuntoX?: number;
+  guardaX?: number;
+}
+
+function chunkCenter(c: PositionedChunk): number {
+  return (c.xStart + c.xEnd) / 2;
+}
+
+function detectHeaderLayout(row: PositionedRow, normLine: string): TableColumnLayout {
+  const findChunks = (rx: RegExp) =>
+    row.chunks.filter((c) => rx.test(normalizeMilitaryText(c.text)));
+
+  if (
+    normLine.includes('OF-DE-DIA') ||
+    normLine.includes('OF DE DIA') ||
+    (normLine.includes('ADJUNTO') && normLine.includes('GUARDA'))
+  ) {
+    const findCenter = (rx: RegExp): number | undefined => {
+      const c = row.chunks.find((ch) => rx.test(normalizeMilitaryText(ch.text)));
+      return c ? chunkCenter(c) : undefined;
+    };
+    return {
+      mode: 'qg_gues_multi',
+      diaX: findCenter(/\bDIAS?\b/),
+      semX: findCenter(/\b(?:SEM|DIA\s*SEM|SEMANA)\b/),
+      ofDiaX: findCenter(/OF[\s-]*DE[\s-]*DIA/) ?? 160,
+      adjuntoX: findCenter(/ADJUNTO/) ?? 300,
+      guardaX: findCenter(/GUARDA/) ?? 440,
+    };
+  }
+
+  const diasChunks = findChunks(/\bDIAS?\b/);
+  const omChunks = findChunks(/\bOM\b/);
+  const nomeChunks = findChunks(/\b(?:NOME|POSTO|GRADUACAO|MILITAR)\b/);
+  const efetivoChunks = findChunks(/\bEFETIVO\b/);
+
+  // Detect side-by-side two-up table (e.g. DIAS | OM | DIAS | OM)
+  let splitX: number | undefined;
+  if (diasChunks.length >= 2 && omChunks.length >= 2) {
+    const leftEnd = Math.max(diasChunks[0].xEnd, omChunks[0].xEnd);
+    const rightStart = Math.min(diasChunks[1].xStart, omChunks[1].xStart);
+    if (rightStart > leftEnd) {
+      splitX = (leftEnd + rightStart) / 2;
+    }
+  }
+
+  const firstOmX = omChunks[0] ? chunkCenter(omChunks[0]) : undefined;
+  const firstDiasX = diasChunks[0] ? chunkCenter(diasChunks[0]) : undefined;
+  const firstNomeX = nomeChunks[0] ? chunkCenter(nomeChunks[0]) : undefined;
+  const firstEfetivoX = efetivoChunks[0] ? chunkCenter(efetivoChunks[0]) : undefined;
+
+  if (
+    firstNomeX !== undefined &&
+    firstOmX !== undefined &&
+    firstDiasX !== undefined &&
+    firstOmX < firstDiasX
+  ) {
+    return {
+      mode: 'carceraria',
+      omX: firstOmX,
+      nomeX: firstNomeX,
+      diasX: firstDiasX,
+    };
+  }
+
+  if (firstOmX !== undefined && firstDiasX !== undefined && firstOmX < firstDiasX) {
+    return {
+      mode: 'om_first',
+      splitX,
+      omX: firstOmX,
+      diasX: firstDiasX,
+      efetivoX: firstEfetivoX,
+    };
+  }
+
+  return {
+    mode: 'standard',
+    splitX,
+    diasX: firstDiasX,
+    omX: firstOmX,
+    nomeX: firstNomeX,
+    efetivoX: firstEfetivoX,
+  };
+}
+
+/**
+ * Guarded leading day extraction for standard rows when DIAS and OM are glued in one chunk.
+ * Rejects ordinal prefixes like "1º BI Mec", "2º BI Mtz", "3º Sgt", "1 (um) Ten", "9º Pel PE".
+ */
+function extractLeadingDayAndTail(
+  rawChunk: string,
+  maxDays: number
+): { days: number[]; tail: string } | null {
+  const trimmed = rawChunk.trim();
+  if (!trimmed || looksLikeEfetivoText(trimmed) || isAnyOmText(trimmed)) {
+    // Only allow if it explicitly starts with day(s) followed by space and an OM
+    const dayThenOm = trimmed.match(
+      /^(\d{1,2}(?:\s+a\s+\d{1,2})?)\s+(.+)$/i
+    );
+    if (!dayThenOm) return null;
+    const candidateTail = dayThenOm[2].trim();
+    // Reject "1 (um)..." or "1º..." where the digit belongs to a rank/OM/efetivo
+    if (/^\(/.test(candidateTail) || /^[º°]/.test(candidateTail)) return null;
+    if (!isAnyOmText(candidateTail) && !isWeekdayOnlyText(candidateTail.split(/\s+/)[0] ?? '')) {
+      return null;
+    }
+    const parsedDays = parseDaysListToken(dayThenOm[1], maxDays);
+    if (parsedDays.length === 0) return null;
+    return { days: parsedDays, tail: candidateTail };
+  }
+
+  const m = trimmed.match(/^(\d{1,2}(?:\s+a\s+\d{1,2})?)\s+(.+)$/i);
+  if (!m) return null;
+  const tail = m[2].trim();
+  if (/^\(/.test(tail) || /^[º°]/.test(tail)) return null;
+  const parsedDays = parseDaysListToken(m[1], maxDays);
+  if (parsedDays.length === 0) return null;
+  return { days: parsedDays, tail };
 }
 
 /**
@@ -640,9 +902,221 @@ export async function parseGuesScheduleFile(
   const buckets = new Map<string, InternalSectionBucket>();
   let currentSectionTitle = '';
   let currentCanonical = '';
-  let currentMode: 'standard' | 'om_first' | 'carceraria' | 'qg_gues_multi' = 'standard';
-  let multiColCenters: { ofDiaX: number; adjuntoX: number; guardaX: number } | null = null;
+  let layout: TableColumnLayout = { mode: 'standard' };
+  let justSetTitle = false;
   let reachedObs = false;
+
+  // Continuation context for wrapped multi-line table cells within the current section
+  let lastOmWasFirstBiMec: boolean | null = null;
+  let lastStandardDays: number[] = [];
+  let pendingDaysForNextRow: number[] = [];
+
+  const resetRowContext = () => {
+    lastOmWasFirstBiMec = null;
+    lastStandardDays = [];
+    pendingDaysForNextRow = [];
+  };
+
+  const processStandardHalf = (
+    halfChunks: PositionedChunk[],
+    bucket: InternalSectionBucket,
+    halfLayout: TableColumnLayout
+  ) => {
+    const texts = halfChunks.map((c) => c.text.trim()).filter(Boolean);
+    if (texts.length === 0) return;
+    const fullHalf = texts.join(' ').trim();
+
+    if (texts.length === 1 && looksLikeEfetivoText(texts[0])) {
+      if (!bucket.efetivo) bucket.efetivo = texts[0];
+      return;
+    }
+
+    // Extract day(s), OM, soldier, efetivo using header X positions when available
+    let days: number[] = [];
+    let omText = '';
+    let rawSoldier = '';
+
+    const hasColumnPositions =
+      halfLayout.diasX !== undefined &&
+      halfLayout.omX !== undefined &&
+      halfLayout.splitX === undefined;
+
+    if (hasColumnPositions && halfChunks.length >= 2) {
+      const colAnchors: { key: 'dias' | 'om' | 'nome' | 'efetivo'; x: number }[] = [
+        { key: 'dias', x: halfLayout.diasX! },
+        { key: 'om', x: halfLayout.omX! },
+      ];
+      if (halfLayout.nomeX !== undefined) colAnchors.push({ key: 'nome', x: halfLayout.nomeX });
+      if (halfLayout.efetivoX !== undefined) {
+        colAnchors.push({ key: 'efetivo', x: halfLayout.efetivoX });
+      }
+
+      const dayParts: string[] = [];
+      const omParts: string[] = [];
+      const nomeParts: string[] = [];
+      const efParts: string[] = [];
+
+      for (const ch of halfChunks) {
+        const txt = ch.text.trim();
+        if (!txt || isWeekdayOnlyText(txt)) continue;
+        const cx = chunkCenter(ch);
+        let best = colAnchors[0];
+        let bestDist = Math.abs(cx - best.x);
+        for (let i = 1; i < colAnchors.length; i++) {
+          const d = Math.abs(cx - colAnchors[i].x);
+          if (d < bestDist) {
+            bestDist = d;
+            best = colAnchors[i];
+          }
+        }
+        if (looksLikeEfetivoText(txt)) {
+          efParts.push(txt);
+        } else if (best.key === 'dias') {
+          const direct = parseDaysListToken(txt, maxDays);
+          if (direct.length > 0) {
+            dayParts.push(txt);
+          } else {
+            const split = extractLeadingDayAndTail(txt, maxDays);
+            if (split) {
+              dayParts.push(split.days.join(', '));
+              omParts.push(split.tail);
+            } else if (isAnyOmText(txt)) {
+              omParts.push(txt);
+            }
+          }
+        } else if (best.key === 'om') {
+          const glued = txt.match(/^(.+?(?:\(Es\)|GUEs|B Es Com|Cia C|Pel PE))\s+(.+)$/i);
+          if (glued) {
+            omParts.push(glued[1].trim());
+            const tail = glued[2].trim();
+            if (looksLikeEfetivoText(tail)) efParts.push(tail);
+            else if (looksLikeSoldierName(tail) || bucket.hasNamedSoldiers) nomeParts.push(tail);
+          } else {
+            omParts.push(txt);
+          }
+        } else if (best.key === 'nome') {
+          nomeParts.push(txt);
+        } else {
+          efParts.push(txt);
+        }
+      }
+
+      if (efParts.length > 0 && !bucket.efetivo) {
+        bucket.efetivo = efParts.join(' ');
+      }
+      if (dayParts.length > 0) {
+        days = parseDaysListToken(dayParts.join(', '), maxDays);
+      }
+      omText = omParts.join(' ').trim();
+      rawSoldier = nomeParts.join(' ').trim();
+    } else {
+      // Positional order parsing (handles two-up halves and DOCX/TXT tables cleanly)
+      let remaining: string[] = [];
+      const directDays = parseDaysListToken(texts[0], maxDays);
+      if (directDays.length > 0) {
+        days = directDays;
+        remaining = texts.slice(1);
+      } else {
+        const leading = extractLeadingDayAndTail(texts[0], maxDays);
+        if (leading) {
+          days = leading.days;
+          remaining = [leading.tail, ...texts.slice(1)];
+        } else {
+          // No leading days: could be continuation line (wrapped days, wrapped OM, or wrapped soldier name)
+          if (looksLikeEfetivoText(fullHalf)) {
+            if (!bucket.efetivo) bucket.efetivo = fullHalf;
+            return;
+          }
+          if (isAnyOmText(fullHalf) && pendingDaysForNextRow.length > 0) {
+            days = pendingDaysForNextRow;
+            pendingDaysForNextRow = [];
+            remaining = texts;
+          } else if (
+            lastOmWasFirstBiMec &&
+            lastStandardDays.length > 0 &&
+            bucket.hasNamedSoldiers &&
+            looksLikeSoldierName(fullHalf)
+          ) {
+            for (const d of lastStandardDays) {
+              const prev = bucket.unitDaysMap.get(d);
+              if (prev && !prev.rawSoldier) {
+                bucket.unitDaysMap.set(d, { rawSoldier: fullHalf });
+              }
+            }
+            return;
+          } else {
+            return;
+          }
+        }
+      }
+
+      for (const part of remaining) {
+        if (!part || isWeekdayOnlyText(part)) continue;
+        if (looksLikeEfetivoText(part)) {
+          if (!bucket.efetivo) bucket.efetivo = part;
+          continue;
+        }
+        if (!omText && isAnyOmText(part)) {
+          omText = part;
+          continue;
+        }
+        if (!omText) {
+          const glued = part.match(
+            /^(.+?(?:\(Es\)|GUEs|B Es Com|Cia C|Pel PE))\s+(.+)$/i
+          );
+          if (glued) {
+            omText = glued[1].trim();
+            const tail = glued[2].trim();
+            if (looksLikeEfetivoText(tail)) {
+              if (!bucket.efetivo) bucket.efetivo = tail;
+            } else if (looksLikeSoldierName(tail)) {
+              rawSoldier = tail;
+            }
+            continue;
+          }
+          omText = part;
+          continue;
+        }
+        if (looksLikeSoldierName(part) || bucket.hasNamedSoldiers) {
+          rawSoldier = rawSoldier ? `${rawSoldier} ${part}` : part;
+        }
+      }
+    }
+
+    // Handle wrapped multi-line DIAS cell (days present, OM empty -> either continuation of previous OM or pending for next row)
+    if (days.length > 0 && !omText) {
+      if (lastOmWasFirstBiMec !== null) {
+        for (const d of days) {
+          bucket.allDaysSeen.add(d);
+          if (lastOmWasFirstBiMec) {
+            bucket.unitDaysMap.set(d, { rawSoldier: rawSoldier || undefined });
+          }
+        }
+        lastStandardDays = days;
+      } else {
+        pendingDaysForNextRow = [...pendingDaysForNextRow, ...days];
+      }
+      return;
+    }
+
+    if (days.length === 0 && omText && pendingDaysForNextRow.length > 0) {
+      days = pendingDaysForNextRow;
+      pendingDaysForNextRow = [];
+    }
+
+    if (days.length === 0) return;
+
+    const isUnit = isFirstBiMecUnit(omText);
+    lastOmWasFirstBiMec = omText ? isUnit : lastOmWasFirstBiMec;
+    lastStandardDays = days;
+
+    for (const d of days) {
+      bucket.allDaysSeen.add(d);
+      if (isUnit) {
+        bucket.unitDaysMap.set(d, { rawSoldier: rawSoldier || undefined });
+      }
+    }
+  };
 
   for (const row of rows) {
     const texts = row.chunks.map((c) => c.text.trim()).filter(Boolean);
@@ -659,67 +1133,84 @@ export async function parseGuesScheduleFile(
 
     // 1. Check if this line is a Table Header row
     if (isTableHeaderRow(texts)) {
-      if (
-        normLine.includes('OF-DE-DIA') ||
-        normLine.includes('OF DE DIA') ||
-        (normLine.includes('ADJUNTO') && normLine.includes('GUARDA'))
-      ) {
-        currentMode = 'qg_gues_multi';
-        // Capture exact x centers of the 3 OM columns for accurate page-break alignment
-        const findCenter = (rx: RegExp, fallback: number): number => {
-          const chunk = row.chunks.find((c) => rx.test(normalizeMilitaryText(c.text)));
-          return chunk ? (chunk.xStart + chunk.xEnd) / 2 : fallback;
-        };
-        multiColCenters = {
-          ofDiaX: findCenter(/OF[\s-]*DE[\s-]*DIA/, 150),
-          adjuntoX: findCenter(/ADJUNTO/, 300),
-          guardaX: findCenter(/GUARDA/, 450),
-        };
+      justSetTitle = false;
+      resetRowContext();
+      layout = detectHeaderLayout(row, normLine);
+
+      if (layout.mode === 'qg_gues_multi') {
         getOrCreateBucket(buckets, 'Oficial de Dia ao QG GUEs', 'of_dia_gues');
         getOrCreateBucket(buckets, 'Adjunto ao QG GUEs', 'adj_of_dia_gues');
         getOrCreateBucket(buckets, 'Guarda ao QG GUEs', 'guarda_qg_gues');
-      } else if (normLine.includes('NOME') && normLine.indexOf('OM') < normLine.indexOf('DIAS')) {
-        currentMode = 'carceraria';
-      } else if (normLine.indexOf('OM') < normLine.indexOf('DIAS')) {
-        currentMode = 'om_first';
-      } else {
-        currentMode = 'standard';
-      }
-
-      if (currentSectionTitle && currentMode !== 'qg_gues_multi') {
+      } else if (currentSectionTitle) {
         const b = getOrCreateBucket(buckets, currentSectionTitle, currentCanonical || undefined);
-        if (normLine.includes('POSTO') || normLine.includes('GRADUACAO') || normLine.includes('NOME')) {
+        if (
+          normLine.includes('POSTO') ||
+          normLine.includes('GRADUACAO') ||
+          normLine.includes('NOME')
+        ) {
           b.hasNamedSoldiers = true;
         }
       }
       continue;
     }
 
-    // 2. Check if this line is a Section Title
-    if (texts.length <= 2 && isSectionTitleLine(fullLine)) {
+    // 2. Check if this line is a continuation of the section title immediately above (e.g. "(REFORÇO)")
+    if (justSetTitle && isTitleContinuationLine(fullLine)) {
+      const prevKey = currentCanonical;
+      const prevBucket = prevKey ? buckets.get(prevKey) : undefined;
+      currentSectionTitle = `${currentSectionTitle} ${fullLine}`.replace(/\s+/g, ' ').trim();
+      const nextCanonical = classifyCanonicalServiceKey(currentSectionTitle);
+      if (
+        prevBucket &&
+        prevKey !== nextCanonical &&
+        prevBucket.allDaysSeen.size === 0 &&
+        prevBucket.unitDaysMap.size === 0
+      ) {
+        buckets.delete(prevKey);
+      }
+      currentCanonical = nextCanonical;
+      const b = getOrCreateBucket(buckets, currentSectionTitle, currentCanonical);
+      b.title = currentSectionTitle;
+      if (
+        currentCanonical === 'carceraria_sobreaviso' ||
+        currentCanonical === 'carceraria_reserva'
+      ) {
+        layout = { mode: 'carceraria' };
+        b.hasNamedSoldiers = true;
+      }
+      continue;
+    }
+
+    // 3. Check if this line is a Section Title (supports titles split across any number of text runs!)
+    if (isSectionTitleLine(fullLine)) {
       currentSectionTitle = fullLine;
       currentCanonical = classifyCanonicalServiceKey(fullLine);
+      justSetTitle = true;
+      resetRowContext();
+
       if (currentCanonical === 'servico_qg_gues_multi') {
-        currentMode = 'qg_gues_multi';
+        layout = { mode: 'qg_gues_multi' };
       } else if (
         currentCanonical === 'carceraria_sobreaviso' ||
         currentCanonical === 'carceraria_reserva'
       ) {
-        currentMode = 'carceraria';
+        layout = { mode: 'carceraria' };
         const b = getOrCreateBucket(buckets, currentSectionTitle, currentCanonical);
         b.hasNamedSoldiers = true;
       } else {
-        currentMode = 'standard';
+        layout = { mode: 'standard' };
         getOrCreateBucket(buckets, currentSectionTitle, currentCanonical);
       }
       continue;
     }
 
-    // 3. Parse table data rows according to currentMode
+    justSetTitle = false;
+
+    // 4. Parse table data rows according to layout.mode
     if (!currentSectionTitle) continue;
 
-    // 3A. Multi-column SERVIÇO AO QG GUEs-9ªBda Inf Mtz
-    if (currentMode === 'qg_gues_multi') {
+    // 4A. Multi-column SERVIÇO AO QG GUEs-9ªBda Inf Mtz
+    if (layout.mode === 'qg_gues_multi') {
       const firstChunk = row.chunks[0];
       const dayMatch = firstChunk.text.match(/^(\d{1,2})\b/);
       if (!dayMatch) continue;
@@ -733,22 +1224,46 @@ export async function parseGuesScheduleFile(
       adjBucket.allDaysSeen.add(day);
       gdaBucket.allDaysSeen.add(day);
 
-      // Extract remaining chunks (if day was glued with first OM, split it)
+      // Extract OM chunks while strictly excluding weekday tokens (SEG/TER/QUA...)
       const colChunks: PositionedChunk[] = [];
       const restOfFirst = firstChunk.text.slice(dayMatch[0].length).trim();
-      if (restOfFirst) {
-        colChunks.push({ text: restOfFirst, xStart: firstChunk.xStart + 30, xEnd: firstChunk.xEnd });
+      if (restOfFirst && !isWeekdayOnlyText(restOfFirst)) {
+        const strippedWeekday = restOfFirst
+          .replace(/^(?:SEG|TER|QUA|QUI|SEX|S[AÁ]B|DOM)\.?\s+/i, '')
+          .trim();
+        if (strippedWeekday && !isWeekdayOnlyText(strippedWeekday)) {
+          colChunks.push({
+            text: strippedWeekday,
+            xStart: firstChunk.xStart + 30,
+            xEnd: firstChunk.xEnd,
+          });
+        }
       }
       for (let i = 1; i < row.chunks.length; i++) {
-        colChunks.push(row.chunks[i]);
+        const ch = row.chunks[i];
+        if (isWeekdayOnlyText(ch.text)) continue;
+        // Skip chunks clearly positioned in the DIA or SEM column
+        if (
+          layout.semX !== undefined &&
+          layout.ofDiaX !== undefined &&
+          Math.abs(chunkCenter(ch) - layout.semX) < Math.abs(chunkCenter(ch) - layout.ofDiaX) &&
+          !isAnyOmText(ch.text)
+        ) {
+          continue;
+        }
+        colChunks.push(ch);
       }
 
-      if (multiColCenters && colChunks.length > 0) {
+      const ofDiaX = layout.ofDiaX;
+      const adjuntoX = layout.adjuntoX;
+      const guardaX = layout.guardaX;
+
+      if (ofDiaX !== undefined && adjuntoX !== undefined && guardaX !== undefined && colChunks.length > 0) {
         for (const chunk of colChunks) {
-          const center = (chunk.xStart + chunk.xEnd) / 2;
-          const distOf = Math.abs(center - multiColCenters.ofDiaX);
-          const distAdj = Math.abs(center - multiColCenters.adjuntoX);
-          const distGda = Math.abs(center - multiColCenters.guardaX);
+          const center = chunkCenter(chunk);
+          const distOf = Math.abs(center - ofDiaX);
+          const distAdj = Math.abs(center - adjuntoX);
+          const distGda = Math.abs(center - guardaX);
           if (distOf <= distAdj && distOf <= distGda) {
             if (isFirstBiMecUnit(chunk.text)) ofDiaBucket.unitDaysMap.set(day, {});
           } else if (distAdj <= distOf && distAdj <= distGda) {
@@ -767,121 +1282,88 @@ export async function parseGuesScheduleFile(
 
     const bucket = getOrCreateBucket(buckets, currentSectionTitle, currentCanonical || undefined);
 
-    // Capture standalone merged EFETIVO text line if it landed on its own row
-    if (texts.length === 1 && looksLikeEfetivoText(texts[0])) {
-      if (!bucket.efetivo) bucket.efetivo = texts[0];
-      continue;
-    }
-
-    // 3B. Carcerária table: OM | NOME | DIAS (e.g. "57º BI Mtz (Es) | 3º Sgt MYLENA SANTOS | 7 a 14 Dez 26")
-    if (currentMode === 'carceraria') {
+    // 4B. Carcerária table: OM | NOME | DIAS (e.g. "57º BI Mtz (Es) | 3º Sgt MYLENA SANTOS | 7 a 14 Dez 26")
+    if (layout.mode === 'carceraria') {
       const omText = texts[0] ?? '';
       const dateChunk = texts[texts.length - 1] ?? '';
       const soldierChunk = texts.length >= 3 ? texts.slice(1, -1).join(' ') : '';
       const days = parseDateRangeIntoTargetMonthDays(dateChunk, year, month0);
-      for (const d of days) {
-        bucket.allDaysSeen.add(d);
-        if (isFirstBiMecUnit(omText)) {
-          bucket.unitDaysMap.set(d, { rawSoldier: soldierChunk || undefined });
+      if (days.length > 0) {
+        const isUnit = isFirstBiMecUnit(omText);
+        lastOmWasFirstBiMec = isUnit;
+        for (const d of days) {
+          bucket.allDaysSeen.add(d);
+          if (isUnit) {
+            bucket.unitDaysMap.set(d, { rawSoldier: soldierChunk || undefined });
+          }
         }
       }
       continue;
     }
 
-    // 3C. OM-first table (e.g. Cmt 3º PEL SEG: "B Es Com | 8, 15, 25 e 29 | 1 (um) Ten...")
-    if (currentMode === 'om_first') {
-      const omText = texts[0] ?? '';
-      const rest = texts.slice(1);
-      let days: number[] = [];
-      for (const piece of rest) {
+    // 4C. OM-first table (e.g. Cmt 3º PEL SEG: "B Es Com | 8, 15, 25 e 29 | 1 (um) Ten...")
+    if (layout.mode === 'om_first') {
+      if (texts.length === 1 && looksLikeEfetivoText(texts[0])) {
+        if (!bucket.efetivo) bucket.efetivo = texts[0];
+        continue;
+      }
+
+      // Check if first chunk is an OM or a continuation line of wrapped days under the previous OM
+      const firstIsOm = isAnyOmText(texts[0]);
+      let isUnitRow: boolean;
+      let piecesToScan: string[];
+
+      if (firstIsOm) {
+        isUnitRow = isFirstBiMecUnit(texts[0]);
+        lastOmWasFirstBiMec = isUnitRow;
+        piecesToScan = texts.slice(1);
+      } else {
+        // Continuation line (e.g. wrapped days list "17, 21, 25 e 29" belonging to the OM on the row above)
+        const directContinuationDays = parseDaysListToken(texts[0], maxDays);
+        if (directContinuationDays.length > 0 && lastOmWasFirstBiMec !== null) {
+          isUnitRow = lastOmWasFirstBiMec;
+          piecesToScan = texts;
+        } else {
+          // Unknown OM text in first column -> treat as non-1º BI Mec OM row
+          isUnitRow = isFirstBiMecUnit(texts[0]);
+          lastOmWasFirstBiMec = isUnitRow;
+          piecesToScan = texts.slice(1);
+        }
+      }
+
+      const rowDays: number[] = [];
+      for (const piece of piecesToScan) {
         if (looksLikeEfetivoText(piece)) {
           if (!bucket.efetivo) bucket.efetivo = piece;
           continue;
         }
         const parsedDays = parseDaysListToken(piece, maxDays);
         if (parsedDays.length > 0) {
-          days = parsedDays;
+          rowDays.push(...parsedDays);
         }
       }
-      for (const d of days) {
+
+      for (const d of rowDays) {
         bucket.allDaysSeen.add(d);
-        if (isFirstBiMecUnit(omText)) {
+        if (isUnitRow) {
           bucket.unitDaysMap.set(d, {});
         }
       }
       continue;
     }
 
-    // 3D. Standard Day-first table: DIAS | OM | [POSTO/NOME or EFETIVO]
-    let dayToken = '';
-    let remaining: string[] = [];
-
-    // Check if first chunk is pure day(s) or starts with day + OM glued
-    const directDays = parseDaysListToken(texts[0], maxDays);
-    if (directDays.length > 0) {
-      dayToken = texts[0];
-      remaining = texts.slice(1);
+    // 4D. Standard Day-first table: DIAS | OM | [POSTO/NOME or EFETIVO] (supports two-up side-by-side layout)
+    if (layout.splitX !== undefined) {
+      const leftChunks = row.chunks.filter((c) => chunkCenter(c) < layout.splitX!);
+      const rightChunks = row.chunks.filter((c) => chunkCenter(c) >= layout.splitX!);
+      if (leftChunks.length > 0) processStandardHalf(leftChunks, bucket, layout);
+      if (rightChunks.length > 0) processStandardHalf(rightChunks, bucket, layout);
     } else {
-      const leadingDay = texts[0].match(/^(\d{1,2}(?:\s+a\s+\d{1,2})?)\s+(.+)$/i);
-      if (leadingDay) {
-        dayToken = leadingDay[1];
-        remaining = [leadingDay[2], ...texts.slice(1)];
-      } else {
-        // Could be a wrapped EFETIVO text line
-        if (looksLikeEfetivoText(fullLine) && !bucket.efetivo) {
-          bucket.efetivo = fullLine;
-        }
-        continue;
-      }
-    }
-
-    const days = parseDaysListToken(dayToken, maxDays);
-    if (days.length === 0) continue;
-
-    let omText = '';
-    let rawSoldier = '';
-    for (const part of remaining) {
-      if (looksLikeEfetivoText(part)) {
-        if (!bucket.efetivo) bucket.efetivo = part;
-        continue;
-      }
-      if (!omText && isAnyOmText(part)) {
-        omText = part;
-        continue;
-      }
-      if (!omText) {
-        // Might be OM + Soldier glued together on same chunk
-        const glued = part.match(
-          /^(.+?(?:\(Es\)|GUEs|B Es Com|Cia C|Pel PE))\s+(.+)$/i
-        );
-        if (glued) {
-          omText = glued[1].trim();
-          const tail = glued[2].trim();
-          if (looksLikeEfetivoText(tail)) {
-            if (!bucket.efetivo) bucket.efetivo = tail;
-          } else if (looksLikeSoldierName(tail)) {
-            rawSoldier = tail;
-          }
-          continue;
-        }
-        omText = part;
-        continue;
-      }
-      if (looksLikeSoldierName(part) || bucket.hasNamedSoldiers) {
-        rawSoldier = rawSoldier ? `${rawSoldier} ${part}` : part;
-      }
-    }
-
-    for (const d of days) {
-      bucket.allDaysSeen.add(d);
-      if (isFirstBiMecUnit(omText)) {
-        bucket.unitDaysMap.set(d, { rawSoldier: rawSoldier || undefined });
-      }
+      processStandardHalf(row.chunks, bucket, layout);
     }
   }
 
-  // Merge Carcerária (Reserva) into Carcerária (Sobreaviso) only if both exist and neither has conflicting data,
-  // or keep them separate if Reserva has its own 1º BI Mec days.
+  // Merge Carcerária (Reserva) into Carcerária (Sobreaviso) only if Reserva has 0 days for 1º BI Mec
   const carcerariaMain = buckets.get('carceraria_sobreaviso');
   const carcerariaRes = buckets.get('carceraria_reserva');
   if (carcerariaMain && carcerariaRes && carcerariaRes.unitDaysMap.size === 0) {

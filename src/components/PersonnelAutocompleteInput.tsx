@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Ban, Clock, Plus, UserCheck } from 'lucide-react';
+import { Ban, Clock, Plus, TableProperties, UserCheck } from 'lucide-react';
 import { formatShortDatePt } from '../data/initialSchedules';
 import {
   computeRestOrderCandidates,
@@ -15,6 +15,7 @@ import type {
   PersonnelProfile,
   RestOrderCandidate,
   ScheduleEntry,
+  ScheduleModel,
 } from '../types/schedule';
 
 export interface RestOrderContext {
@@ -24,6 +25,9 @@ export interface RestOrderContext {
   missions: MissionRecord[];
   calendarDays?: Record<string, CalendarDayOverride>;
   defaultRankFilter?: string;
+  schedule?: ScheduleModel | null;
+  schedules?: ScheduleModel[];
+  onOpenFullFolga?: () => void;
 }
 
 interface PersonnelAutocompleteInputProps {
@@ -67,7 +71,9 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
   const [creating, setCreating] = useState(false);
   const [dropdownPos, setDropdownPos] = useState<DropdownPos | null>(null);
   const [selectedRankFilter, setSelectedRankFilter] = useState<string>(
-    restOrderContext?.defaultRankFilter ?? 'all'
+    restOrderContext?.schedule
+      ? 'schedule'
+      : restOrderContext?.defaultRankFilter ?? 'all'
   );
   const containerRef = useRef<HTMLDivElement | null>(null);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
@@ -87,13 +93,17 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
     );
   }, [open, availablePool]);
 
-  // Sync default rank filter when opening dropdown on a fresh cell
+  // Sync default filter when opening dropdown on a fresh cell (prefer schedule membership)
   useEffect(() => {
     if (open) {
-      const def = restOrderContext?.defaultRankFilter ?? 'all';
-      setSelectedRankFilter(def !== 'all' && availableRanks.includes(def) ? def : 'all');
+      if (restOrderContext?.schedule) {
+        setSelectedRankFilter('schedule');
+      } else {
+        const def = restOrderContext?.defaultRankFilter ?? 'all';
+        setSelectedRankFilter(def !== 'all' && availableRanks.includes(def) ? def : 'all');
+      }
     }
-  }, [open, restOrderContext?.defaultRankFilter, availableRanks]);
+  }, [open, restOrderContext?.schedule?.id, restOrderContext?.defaultRankFilter, availableRanks]);
 
   const trimmedValue = value.trim();
 
@@ -103,6 +113,8 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
     return computeRestOrderCandidates({
       personnel: availablePool,
       entriesBySchedule: restOrderContext.entriesBySchedule,
+      schedules: restOrderContext.schedules,
+      schedule: restOrderContext.schedule,
       missions: restOrderContext.missions,
       calendarDays: restOrderContext.calendarDays,
       targetDate: restOrderContext.targetDate,
@@ -119,14 +131,22 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
     [allRestCandidates, trimmedValue.length]
   );
 
-  // If a rank chip filtered out all matches while user is typing, count how many match across all ranks
+  // If a schedule/rank chip filtered out all matches while user is typing, count how many match across all ranks
   const allRanksFallbackCount = useMemo(() => {
-    if (!open || !restOrderContext || !trimmedValue || selectedRankFilter === 'all' || restCandidates.length > 0) {
+    if (
+      !open ||
+      !restOrderContext ||
+      !trimmedValue ||
+      selectedRankFilter === 'all' ||
+      restCandidates.length > 0
+    ) {
       return 0;
     }
     return computeRestOrderCandidates({
       personnel: availablePool,
       entriesBySchedule: restOrderContext.entriesBySchedule,
+      schedules: restOrderContext.schedules,
+      schedule: restOrderContext.schedule,
       missions: restOrderContext.missions,
       calendarDays: restOrderContext.calendarDays,
       targetDate: restOrderContext.targetDate,
@@ -188,7 +208,7 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
     const rect = el.getBoundingClientRect();
     const spaceBelow = window.innerHeight - rect.bottom;
     const openUpward = spaceBelow < 320 && rect.top > 320;
-    const width = Math.max(rect.width, restOrderContext ? 336 : 268);
+    const width = Math.max(rect.width, restOrderContext ? 404 : 268);
     const maxLeft = Math.max(8, window.innerWidth - width - 8);
     setDropdownPos({
       top: openUpward ? rect.top - 4 : rect.bottom + 4,
@@ -329,32 +349,61 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
             }}
             className="z-[90] rounded-xl bg-[#111614] border border-[#28352F] shadow-[0_18px_40px_rgba(0,0,0,0.65)] overflow-hidden flex flex-col max-h-80"
           >
-            {/* Rest Order Header & Quick Rank Chips */}
+            {/* Rest Order Header & Quick Filter Chips */}
             {restOrderContext ? (
               <div className="px-3 py-2 bg-[#161D1A] border-b border-[#1F2924] space-y-1.5 shrink-0">
                 <div className="flex items-center justify-between gap-2 text-[11px]">
-                  <span className="font-semibold text-[#F1F5F3] flex items-center gap-1.5">
-                    <Clock className="w-3 h-3 text-[#C8A45D]" />
-                    <span>
-                      Ordem de Folga
-                      <span className="ml-1.5 font-mono text-[10px] font-normal text-[#A4B3AB]">
-                        ({allRestCandidates.length})
-                      </span>
+                  <span className="font-semibold text-[#F1F5F3] flex items-center gap-1.5 min-w-0">
+                    <Clock className="w-3 h-3 text-[#C8A45D] shrink-0" />
+                    <span className="truncate">
+                      Folga ({allRestCandidates.length})
                     </span>
                   </span>
-                  <span
-                    className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded border ${
-                      restOrderContext.isRedScale
-                        ? 'bg-[#241214] text-[#FCA5A5] border-[#5A262B]'
-                        : 'bg-[#13281E] text-[#8CC4A7] border-[#2D6248]'
-                    }`}
-                  >
-                    {restOrderContext.isRedScale ? 'Vermelha (V)' : 'Preta (P)'}
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span
+                      className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                        restOrderContext.isRedScale
+                          ? 'bg-[#241214] text-[#FCA5A5] border-[#5A262B]'
+                          : 'bg-[#13281E] text-[#8CC4A7] border-[#2D6248]'
+                      }`}
+                    >
+                      {restOrderContext.isRedScale ? 'Vermelha' : 'Preta'}
+                    </span>
+                    {restOrderContext.onOpenFullFolga && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setOpen(false);
+                          restOrderContext.onOpenFullFolga?.();
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#63512C] bg-[#1C1810] hover:bg-[#272115] text-[10px] font-semibold text-[#DFBE78] transition-colors cursor-pointer"
+                      >
+                        <TableProperties className="w-3 h-3" />
+                        <span>Ver mais</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                {availableRanks.length > 1 && (
+                {(restOrderContext.schedule || availableRanks.length > 1) && (
                   <div className="flex items-center gap-1 overflow-x-auto pb-0.5 schedule-scroll">
+                    {restOrderContext.schedule && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setSelectedRankFilter('schedule');
+                        }}
+                        className={`px-2 py-0.5 rounded text-[10px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                          selectedRankFilter === 'schedule'
+                            ? 'bg-[#1C2521] text-[#DFBE78] border border-[#63512C]'
+                            : 'bg-[#0D1210] text-[#A4B3AB] hover:text-[#F1F5F3] border border-[#1F2924]'
+                        }`}
+                      >
+                        Da escala
+                      </button>
+                    )}
                     <button
                       type="button"
                       onMouseDown={(e) => {
@@ -457,10 +506,10 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
                           </div>
                         </div>
 
-                        <div className="text-right shrink-0">
+                        <div className="text-right shrink-0 max-w-[185px]">
                           {!cand.eligibleForScale ? (
                             <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[#FCA5A5]">
-                              <Ban className="w-3 h-3" />
+                              <Ban className="w-3 h-3 shrink-0" />
                               <span>
                                 {cand.person.scaleMode === 'red_only'
                                   ? 'Só Vermelha'
@@ -473,23 +522,43 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
                             <span className="text-[10px] font-medium text-[#DFBE78]">
                               {cand.busyReason}
                             </span>
-                          ) : cand.daysSinceLastDuty === null ? (
-                            <div className="text-[10px] font-semibold text-[#8CC4A7]">
-                              Sem serviço
-                            </div>
                           ) : (
-                            <div>
-                              <div className="font-mono text-[11px] font-bold text-[#8CC4A7] tabular-nums">
-                                {cand.daysSinceLastDuty === 0
-                                  ? '0d (Dobra)'
-                                  : `${cand.daysSinceLastDuty}×1 (${cand.daysSinceLastDuty}d)`}
-                              </div>
-                              {cand.lastDutyDate && (
-                                <div className="font-mono text-[9px] text-[#6E7E76] tabular-nums">
-                                  Últ: {formatShortDatePt(cand.lastDutyDate)}
+                            (() => {
+                              const lastDate = cand.lastDutyDate ?? cand.lastAnyDutyDate;
+                              const lastLabel = cand.lastDutyLabel ?? cand.lastAnyDutyLabel;
+                              const folgaText =
+                                cand.daysSinceLastDuty === null
+                                  ? 'Sem serviço'
+                                  : cand.daysSinceLastDuty === 0
+                                  ? '0 dias (Dobra)'
+                                  : cand.daysSinceLastDuty === 1
+                                  ? '1 dia de folga'
+                                  : `${cand.daysSinceLastDuty} dias de folga`;
+                              const lastSummary = lastDate
+                                ? `Últ: ${formatShortDatePt(lastDate)}${
+                                    lastLabel ? ` · ${lastLabel}` : ''
+                                  }`
+                                : 'Sem registro anterior';
+                              return (
+                                <div>
+                                  <div
+                                    className={`font-mono text-[11px] font-bold tabular-nums ${
+                                      cand.daysSinceLastDuty === 0
+                                        ? 'text-[#FCA5A5]'
+                                        : 'text-[#8CC4A7]'
+                                    }`}
+                                  >
+                                    {folgaText}
+                                  </div>
+                                  <div
+                                    title={lastSummary}
+                                    className="text-[10px] text-[#A4B3AB] truncate"
+                                  >
+                                    {lastSummary}
+                                  </div>
                                 </div>
-                              )}
-                            </div>
+                              );
+                            })()
                           )}
                         </div>
                       </button>
@@ -540,7 +609,15 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
 
               {restOrderContext && restCandidates.length === 0 && (
                 <div className="px-3 py-3 text-xs text-[#A4B3AB] text-center space-y-2">
-                  <div>Nenhum militar encontrado em {selectedRankFilter === 'all' ? 'todo o efetivo' : selectedRankFilter}.</div>
+                  <div>
+                    Nenhum militar encontrado em{' '}
+                    {selectedRankFilter === 'all'
+                      ? 'todo o efetivo'
+                      : selectedRankFilter === 'schedule'
+                      ? 'militares desta escala'
+                      : selectedRankFilter}
+                    .
+                  </div>
                   {allRanksFallbackCount > 0 && (
                     <button
                       type="button"
@@ -550,7 +627,7 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
                       }}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#1C1810] hover:bg-[#252014] border border-[#63512C] text-[#DFBE78] text-[11px] font-medium cursor-pointer transition-colors"
                     >
-                      <span>Ver em todas as graduações ({allRanksFallbackCount})</span>
+                      <span>Ver em todo o efetivo ({allRanksFallbackCount})</span>
                     </button>
                   )}
                 </div>

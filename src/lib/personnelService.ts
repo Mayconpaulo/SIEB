@@ -50,6 +50,21 @@ function createDocId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function sanitizeAssignedScheduleIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const clean = item.trim();
+      if (clean && BLUEPRINT_LIMITS.ID_REGEX.test(clean) && clean.length <= BLUEPRINT_LIMITS.MAX_ID_LEN) {
+        unique.add(clean);
+      }
+    }
+    if (unique.size >= BLUEPRINT_LIMITS.MAX_ASSIGNED_SCHEDULES) break;
+  }
+  return Array.from(unique);
+}
+
 /**
  * Merges Firestore personnel records with the preloaded battalion roster when
  * the battalion roster has not yet been fully persisted to Firestore.
@@ -296,6 +311,7 @@ export function subscribeToPersonnel(
           rawMode === 'black_only' || rawMode === 'red_only' || rawMode === 'none'
             ? rawMode
             : 'both';
+        const assignedScheduleIds = sanitizeAssignedScheduleIds(d.assignedScheduleIds);
         return {
           id: snap.id,
           fullName: String(d.fullName ?? ''),
@@ -305,6 +321,7 @@ export function subscribeToPersonnel(
           normalizedKey: String(d.normalizedKey ?? ''),
           active: Boolean(d.active),
           scaleMode,
+          ...(assignedScheduleIds.length > 0 ? { assignedScheduleIds } : {}),
           createdAt: formatTimestamp(d.createdAt),
           updatedAt: formatTimestamp(d.updatedAt),
         };
@@ -470,6 +487,7 @@ export async function createPersonnelProfile(
     rank: string;
     company: string;
     scaleMode?: PersonnelScaleMode;
+    assignedScheduleIds?: string[];
   },
   existingPersonnel: PersonnelProfile[]
 ): Promise<{ profile: PersonnelProfile; created: boolean }> {
@@ -480,6 +498,7 @@ export async function createPersonnelProfile(
   const rank = normalizeRankLabel(input.rank).slice(0, BLUEPRINT_LIMITS.MAX_RANK_LEN);
   const company = input.company.trim().slice(0, BLUEPRINT_LIMITS.MAX_COMPANY_LEN);
   const scaleMode: PersonnelScaleMode = input.scaleMode ?? 'both';
+  const assignedScheduleIds = sanitizeAssignedScheduleIds(input.assignedScheduleIds);
 
   if (fullName.length < 2 || warName.length < 2) {
     throw new Error('Informe um nome válido (mínimo 2 caracteres).');
@@ -508,6 +527,7 @@ export async function createPersonnelProfile(
       normalizedKey,
       active: true,
       scaleMode,
+      ...(assignedScheduleIds.length > 0 ? { assignedScheduleIds } : {}),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -541,6 +561,7 @@ export async function createPersonnelProfile(
         normalizedKey,
         active: true,
         scaleMode,
+        ...(assignedScheduleIds.length > 0 ? { assignedScheduleIds } : {}),
       },
     };
   } catch (error) {
@@ -638,6 +659,7 @@ export async function updatePersonnelProfile(
     rank: string;
     company: string;
     scaleMode?: PersonnelScaleMode;
+    assignedScheduleIds?: string[];
   }
 ): Promise<void> {
   await verifyServerAdminToken(adminToken);
@@ -647,6 +669,10 @@ export async function updatePersonnelProfile(
   const rank = normalizeRankLabel(patch.rank).slice(0, BLUEPRINT_LIMITS.MAX_RANK_LEN);
   const company = patch.company.trim().slice(0, BLUEPRINT_LIMITS.MAX_COMPANY_LEN);
   const scaleMode: PersonnelScaleMode = patch.scaleMode ?? person.scaleMode ?? 'both';
+  const hasSchedulePatch = patch.assignedScheduleIds !== undefined;
+  const assignedScheduleIds = hasSchedulePatch
+    ? sanitizeAssignedScheduleIds(patch.assignedScheduleIds)
+    : sanitizeAssignedScheduleIds(person.assignedScheduleIds);
   const normalizedKey = buildNormalizedKey(warName, fullName).slice(
     0,
     BLUEPRINT_LIMITS.MAX_NORMALIZED_KEY_LEN
@@ -668,6 +694,7 @@ export async function updatePersonnelProfile(
         company,
         normalizedKey,
         scaleMode,
+        ...(hasSchedulePatch ? { assignedScheduleIds } : {}),
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -680,10 +707,15 @@ export async function updatePersonnelProfile(
         normalizedKey,
         active: person.active,
         scaleMode,
+        ...(assignedScheduleIds.length > 0 ? { assignedScheduleIds } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     }
+    const scheduleDetail =
+      assignedScheduleIds.length > 0
+        ? ` · Escala(s) vinculada(s): ${assignedScheduleIds.join(', ')}`
+        : ' · Escala: Automática pela graduação';
     batch.set(doc(db, 'audit_logs', createDocId('log')), {
       action: 'update_personnel',
       scheduleId: person.id,
@@ -692,7 +724,7 @@ export async function updatePersonnelProfile(
         0,
         BLUEPRINT_LIMITS.MAX_SUMMARY_LEN
       ),
-      details: `Anterior: ${person.rank ? `${person.rank} ` : ''}${person.warName} (${person.company || 'Sem Cia'}) → Novo: ${rank ? `${rank} ` : ''}${warName} (${company || 'Sem Cia'}) · Escala: ${SCALE_MODE_LABELS[scaleMode]}`.slice(
+      details: `Anterior: ${person.rank ? `${person.rank} ` : ''}${person.warName} (${person.company || 'Sem Cia'}) → Novo: ${rank ? `${rank} ` : ''}${warName} (${company || 'Sem Cia'}) · Escala: ${SCALE_MODE_LABELS[scaleMode]}${scheduleDetail}`.slice(
         0,
         BLUEPRINT_LIMITS.MAX_DETAILS_LEN
       ),

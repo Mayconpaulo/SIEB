@@ -154,6 +154,10 @@
           "type": "array",
           "description": "Períodos específicos de datas em que o militar não pode concorrer a serviço (até 20 períodos)."
         },
+        "assignedScheduleIds": {
+          "type": "array",
+          "description": "IDs das escalas específicas às quais este militar pertence (sobrescreve a classificação automática por graduação; até 20 escalas)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

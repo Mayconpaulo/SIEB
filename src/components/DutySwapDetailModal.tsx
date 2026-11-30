@@ -1,6 +1,6 @@
 import React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowLeftRight, CalendarDays, ShieldCheck, X } from 'lucide-react';
+import { ArrowLeftRight, CalendarDays, Lock, ShieldCheck, X } from 'lucide-react';
 import { formatFullDatePt } from '../data/initialSchedules';
 import { parseDutyCell } from '../lib/matrixEngine';
 import { SPRING_MODAL, TRANSITION_MICRO } from '../lib/motion';
@@ -145,11 +145,15 @@ export const DutyAssignmentBadge: React.FC<DutyAssignmentBadgeProps> = ({
   if (parsed.isNoService) {
     return (
       <span
-        title="Sem serviço do 1º BI Mec (Es) nesta data"
-        aria-label="Sem serviço do 1º BI Mec (Es)"
-        className="inline-flex items-center justify-center min-w-[26px] h-6 px-1.5 rounded border border-[#28352F] bg-[#0D1210] font-mono text-xs font-bold text-[#6E7E76] select-none"
+        title="Dia bloqueado — sem serviço do 1º BI Mec (Es)"
+        aria-label="Dia bloqueado — sem serviço do 1º BI Mec (Es)"
+        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-[#5B6774] bg-[#252B32] font-mono text-xs font-bold text-[#CBD5E1] select-none"
       >
-        X
+        <Lock className="w-3 h-3 text-[#94A3B8] shrink-0" />
+        <span>X</span>
+        <span className="font-sans text-[10px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+          Bloqueado
+        </span>
       </span>
     );
   }

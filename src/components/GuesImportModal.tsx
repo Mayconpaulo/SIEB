@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { slugifyId } from '../data/initialSchedules';
+import { clearWorkingDraft } from '../lib/autoUpdate';
 import {
   buildGuesMonthUpdates,
   getDaysInMonth,
@@ -80,6 +81,7 @@ export const GuesImportModal: React.FC<GuesImportModalProps> = ({
   const [selectedMonth0, setSelectedMonth0] = useState<number>(11);
   const [excludedKeys, setExcludedKeys] = useState<Set<string>>(new Set());
   const [showOtherOmServices, setShowOtherOmServices] = useState(false);
+  const [expandedDayEditorKey, setExpandedDayEditorKey] = useState<string | null>(null);
 
   // Per-missing-item target schedule selection when clicking "Adicionar coluna"
   const [targetScheduleByMissingKey, setTargetScheduleByMissingKey] = useState<
@@ -92,7 +94,28 @@ export const GuesImportModal: React.FC<GuesImportModalProps> = ({
     setProgressText('');
     setExcludedKeys(new Set());
     setShowOtherOmServices(false);
+    setExpandedDayEditorKey(null);
     setTargetScheduleByMissingKey({});
+  };
+
+  const toggleDayForService = (serviceKey: string, dayNum: number) => {
+    setParsedDoc((prev) => {
+      if (!prev) return prev;
+      const dateIso = `${selectedYear}-${String(selectedMonth0 + 1).padStart(2, '0')}-${String(
+        dayNum
+      ).padStart(2, '0')}`;
+      return {
+        ...prev,
+        services: prev.services.map((svc) => {
+          if (svc.key !== serviceKey) return svc;
+          const exists = svc.daysForUnit.some((d) => d.day === dayNum);
+          const nextDays = exists
+            ? svc.daysForUnit.filter((d) => d.day !== dayNum)
+            : [...svc.daysForUnit, { day: dayNum, dateIso }].sort((a, b) => a.day - b.day);
+          return { ...svc, daysForUnit: nextDays };
+        }),
+      };
+    });
   };
 
   const handleClose = () => {
@@ -306,6 +329,8 @@ export const GuesImportModal: React.FC<GuesImportModalProps> = ({
           `Importação Escala GUEs (${monthLabel})`,
           `Arquivo: ${parsedDoc.fileName} | ${u.unlockedCells} célula(s) liberada(s) 1º BI Mec, ${u.lockedCells} marcada(s) com X, ${u.prefilledCells} militar(es) pré-preenchido(s).`
         );
+        // Clear any stale local draft so previously open cells never override newly locked 'X' cells
+        clearWorkingDraft(`schedule_draft_${u.schedule.id}`);
         totalUnlocked += u.unlockedCells;
         totalLocked += u.lockedCells;
         totalPrefilled += u.prefilledCells;
@@ -717,19 +742,32 @@ export const GuesImportModal: React.FC<GuesImportModalProps> = ({
                                   </div>
                                 </label>
 
-                                <span
-                                  className={`font-mono text-[11px] font-semibold px-2 py-0.5 rounded border shrink-0 tabular-nums ${
-                                    hasUnitDays
-                                      ? 'bg-[#13281E] text-[#8CC4A7] border-[#2D6248]'
-                                      : 'bg-[#161D1A] text-[#6E7E76] border-[#28352F]'
-                                  }`}
-                                >
-                                  {hasUnitDays
-                                    ? `${service.daysForUnit.length} ${
-                                        service.daysForUnit.length === 1 ? 'dia' : 'dias'
-                                      }`
-                                    : '0 dias (tudo X)'}
-                                </span>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedDayEditorKey((prev) =>
+                                        prev === service.key ? null : service.key
+                                      )
+                                    }
+                                    className="px-2 py-0.5 rounded border border-[#28352F] bg-[#161D1A] hover:border-[#C8A45D] text-[11px] font-medium text-[#C8D4CD] hover:text-[#DFBE78] cursor-pointer transition-colors"
+                                  >
+                                    {expandedDayEditorKey === service.key ? 'Ocultar dias' : 'Revisar dias'}
+                                  </button>
+                                  <span
+                                    className={`font-mono text-[11px] font-semibold px-2 py-0.5 rounded border tabular-nums ${
+                                      hasUnitDays
+                                        ? 'bg-[#13281E] text-[#8CC4A7] border-[#2D6248]'
+                                        : 'bg-[#161D1A] text-[#6E7E76] border-[#28352F]'
+                                    }`}
+                                  >
+                                    {hasUnitDays
+                                      ? `${service.daysForUnit.length} ${
+                                          service.daysForUnit.length === 1 ? 'dia' : 'dias'
+                                        }`
+                                      : '0 dias (tudo X)'}
+                                  </span>
+                                </div>
                               </div>
 
                               {service.efetivo && (
@@ -767,6 +805,43 @@ export const GuesImportModal: React.FC<GuesImportModalProps> = ({
                               ) : (
                                 <div className="pl-6 text-[11px] text-[#6E7E76]">
                                   1º BI Mec (Es) não foi escalado neste mês — todos os dias do mês receberão X.
+                                </div>
+                              )}
+
+                              {expandedDayEditorKey === service.key && (
+                                <div className="pl-6 pt-2 space-y-1.5">
+                                  <div className="text-[11px] text-[#A4B3AB]">
+                                    Clique em qualquer dia para alternar entre <strong className="text-[#8CC4A7]">Liberado (1º BI Mec)</strong> e <strong className="text-[#94A3B8]">Bloqueado (X)</strong>:
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {Array.from(
+                                      { length: getDaysInMonth(selectedYear, selectedMonth0) },
+                                      (_, i) => i + 1
+                                    ).map((dayNum) => {
+                                      const isOpen = service.daysForUnit.some(
+                                        (d) => d.day === dayNum
+                                      );
+                                      return (
+                                        <button
+                                          key={dayNum}
+                                          type="button"
+                                          onClick={() => toggleDayForService(service.key, dayNum)}
+                                          className={`w-8 h-7 rounded font-mono text-[11px] font-bold border transition-colors cursor-pointer tabular-nums ${
+                                            isOpen
+                                              ? 'bg-[#24533C] border-[#4B9973] text-[#F1F5F3]'
+                                              : 'bg-[repeating-linear-gradient(135deg,#2D343B_0px,#2D343B_4px,#1E2329_4px,#1E2329_8px)] border-[#4B5662] text-[#94A3B8] hover:border-[#C8A45D]'
+                                          }`}
+                                          title={
+                                            isOpen
+                                              ? `Dia ${dayNum}: Liberado (clique para bloquear com X)`
+                                              : `Dia ${dayNum}: Bloqueado com X (clique para liberar)`
+                                          }
+                                        >
+                                          {String(dayNum).padStart(2, '0')}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
                                 </div>
                               )}
                             </div>

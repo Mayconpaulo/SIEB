@@ -9,6 +9,7 @@ import {
   Clock,
   Lock,
   Search,
+  TableProperties,
   Trash2,
   Users,
   X,
@@ -17,9 +18,9 @@ import { formatFullDatePt, formatShortDatePt } from '../data/initialSchedules';
 import {
   comparePersonnelBySeniority,
   computeRestOrderCandidates,
+  doesPersonBelongToSchedule,
   findMatchingPersonnel,
   formatPersonnelDisplay,
-  getEligibleRanksForSchedule,
   isNoServiceMarker,
   normalizeMilitaryText,
   parseDutyCell,
@@ -40,28 +41,32 @@ interface MultiAssignSeniorityModalProps {
   isOpen: boolean;
   onClose: () => void;
   schedule: ScheduleModel | null;
+  schedules: ScheduleModel[];
   entry: ScheduleEntry | null;
   personnel: PersonnelProfile[];
   entriesBySchedule: Record<string, ScheduleEntry[]>;
   missions: MissionRecord[];
   calendarDays: Record<string, CalendarDayOverride>;
   onApply: (date: string, assignmentsPatch: Record<string, string>) => void;
+  onOpenFullFolga?: () => void;
 }
 
 export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps> = ({
   isOpen,
   onClose,
   schedule,
+  schedules,
   entry,
   personnel,
   entriesBySchedule,
   missions,
   calendarDays,
   onApply,
+  onOpenFullFolga,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [sortMode, setSortMode] = useState<'rest' | 'seniority'>('rest');
-  const [selectedRankFilter, setSelectedRankFilter] = useState<string>('smart');
+  const [selectedRankFilter, setSelectedRankFilter] = useState<string>('schedule');
   const [selectedPeople, setSelectedPeople] = useState<PersonnelProfile[]>([]);
   const [autoSortBySeniority, setAutoSortBySeniority] = useState(true);
 
@@ -88,10 +93,10 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
     return { openColumns: open, lockedColumnIds: locked };
   }, [schedule, entry]);
 
-  const smartRanks = useMemo(
-    () => (schedule ? getEligibleRanksForSchedule(schedule) ?? [] : []),
-    [schedule]
-  );
+  const scheduleMembersCount = useMemo(() => {
+    if (!schedule) return 0;
+    return activePersonnel.filter((p) => doesPersonBelongToSchedule(p, schedule)).length;
+  }, [activePersonnel, schedule]);
 
   const availableRanks = useMemo(
     () =>
@@ -101,16 +106,16 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
     [activePersonnel]
   );
 
-  // Hydrate initial selection from existing open column assignments when opening
+  // Hydrate initial selection strictly from open (non-X) column assignments when opening
   useEffect(() => {
     if (!isOpen || !schedule || !entry) return;
     setSearchQuery('');
     setAutoSortBySeniority(true);
-    setSelectedRankFilter(smartRanks.length > 0 ? 'smart' : 'all');
+    setSelectedRankFilter(scheduleMembersCount > 0 ? 'schedule' : 'all');
 
     const initial: PersonnelProfile[] = [];
     const seenIds = new Set<string>();
-    for (const col of schedule.columns) {
+    for (const col of openColumns) {
       const raw = entry.assignments[col.id] ?? '';
       if (!raw.trim() || isNoServiceMarker(raw)) continue;
       const parsed = parseDutyCell(raw);
@@ -123,14 +128,14 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
           },
           activePersonnel
         );
-        if (matched && !seenIds.has(matched.id)) {
+        if (matched && !seenIds.has(matched.id) && initial.length < openColumns.length) {
           seenIds.add(matched.id);
           initial.push(matched);
         }
       }
     }
     setSelectedPeople(initial);
-  }, [isOpen, schedule, entry, activePersonnel, smartRanks.length]);
+  }, [isOpen, schedule, entry, activePersonnel, openColumns, scheduleMembersCount]);
 
   const selectedIds = useMemo(() => new Set(selectedPeople.map((p) => p.id)), [selectedPeople]);
 
@@ -139,6 +144,8 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
     const list = computeRestOrderCandidates({
       personnel: activePersonnel,
       entriesBySchedule,
+      schedules,
+      schedule,
       missions,
       calendarDays,
       targetDate: entry.date,
@@ -147,7 +154,7 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
       rankFilter: 'all',
     });
     return new Map(list.map((c) => [c.person.id, c]));
-  }, [isOpen, entry, activePersonnel, entriesBySchedule, missions, calendarDays]);
+  }, [isOpen, entry, activePersonnel, entriesBySchedule, schedules, schedule, missions, calendarDays]);
 
   const filteredCandidates = useMemo(() => {
     if (!isOpen || !entry) return [];
@@ -155,9 +162,9 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
     const rawNorm = normalizeMilitaryText(searchQuery);
 
     const pool = activePersonnel.filter((p) => {
-      if (selectedRankFilter === 'smart' && smartRanks.length > 0) {
-        if (!smartRanks.includes(p.rank)) return false;
-      } else if (selectedRankFilter !== 'all' && selectedRankFilter !== 'smart') {
+      if (selectedRankFilter === 'schedule' && schedule) {
+        if (!doesPersonBelongToSchedule(p, schedule)) return false;
+      } else if (selectedRankFilter !== 'all' && selectedRankFilter !== 'schedule') {
         if (p.rank !== selectedRankFilter) return false;
       }
       if (!rawNorm) return true;
@@ -195,10 +202,10 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
   }, [
     isOpen,
     entry,
+    schedule,
     activePersonnel,
     searchQuery,
     selectedRankFilter,
-    smartRanks,
     sortMode,
     restCandidatesMap,
   ]);
@@ -304,10 +311,11 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
                   <p className="text-xs text-[#A4B3AB] truncate">
                     {schedule.name} ·{' '}
                     <span className="font-mono text-[#DFBE78]">
-                      {selectedPeople.length}/{maxSlots} {maxSlots === 1 ? 'vaga aberta' : 'vagas abertas'}
+                      {selectedPeople.length}/{maxSlots}{' '}
+                      {maxSlots === 1 ? 'vaga aberta' : 'vagas abertas'}
                     </span>
                     {lockedColumnIds.size > 0 && (
-                      <span className="text-[#6E7E76]">
+                      <span className="text-[#94A3B8]">
                         {' '}
                         · {lockedColumnIds.size} bloqueada(s) com X
                       </span>
@@ -315,14 +323,27 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={onClose}
-                className="p-1.5 text-[#A4B3AB] hover:text-[#F1F5F3] hover:bg-[#1C2521] rounded-lg cursor-pointer"
-                aria-label="Fechar seleção múltipla"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {onOpenFullFolga && (
+                  <button
+                    type="button"
+                    onClick={onOpenFullFolga}
+                    title="Abrir planilha completa de folga em pop-up sem sair desta tela"
+                    className="btl-btn btl-btn-gold min-h-[34px] px-3 py-1 text-xs"
+                  >
+                    <TableProperties className="w-3.5 h-3.5" />
+                    <span>Ver mais</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="p-1.5 text-[#A4B3AB] hover:text-[#F1F5F3] hover:bg-[#1C2521] rounded-lg cursor-pointer"
+                  aria-label="Fechar seleção múltipla"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             {maxSlots === 0 ? (
@@ -379,19 +400,19 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
                       </div>
                     </div>
 
-                    {/* Rank Filter Chips */}
+                    {/* Rank & Schedule Filter Chips */}
                     <div className="flex items-center gap-1 overflow-x-auto pb-0.5 schedule-scroll">
-                      {smartRanks.length > 0 && (
+                      {scheduleMembersCount > 0 && (
                         <button
                           type="button"
-                          onClick={() => setSelectedRankFilter('smart')}
+                          onClick={() => setSelectedRankFilter('schedule')}
                           className={`px-2.5 py-1 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer border transition-colors ${
-                            selectedRankFilter === 'smart'
+                            selectedRankFilter === 'schedule'
                               ? 'bg-[#1C2521] text-[#DFBE78] border-[#63512C]'
                               : 'bg-[#111614] text-[#A4B3AB] border-[#1F2924] hover:text-[#F1F5F3]'
                           }`}
                         >
-                          Sugeridos ({smartRanks.join(', ')})
+                          Da escala ({scheduleMembersCount})
                         </button>
                       )}
                       <button
@@ -420,6 +441,19 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
                         </button>
                       ))}
                     </div>
+
+                    {selectedPeople.length >= maxSlots && maxSlots > 0 && (
+                      <div className="px-2.5 py-1.5 rounded-md bg-[#1C1810] border border-[#63512C] text-[11px] text-[#DFBE78] flex items-center justify-between gap-2">
+                        <span>
+                          Limite atingido: {selectedPeople.length}/{maxSlots}{' '}
+                          {maxSlots === 1 ? 'vaga aberta' : 'vagas abertas'} neste dia
+                          {lockedColumnIds.size > 0
+                            ? ` (${lockedColumnIds.size} bloqueada(s) com X)`
+                            : ''}
+                          .
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   {/* Candidates List */}
@@ -471,29 +505,57 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
                               </div>
                             </div>
 
-                            <div className="text-right shrink-0">
+                            <div className="text-right shrink-0 max-w-[195px]">
                               {rest && !rest.eligibleForScale ? (
                                 <span className="inline-flex items-center gap-1 text-[10px] text-[#FCA5A5]">
-                                  <Ban className="w-3 h-3" />
+                                  <Ban className="w-3 h-3 shrink-0" />
                                   <span>Não concorre</span>
                                 </span>
                               ) : rest && rest.busyOnTargetDate ? (
                                 <span className="text-[10px] text-[#DFBE78]">
                                   {rest.busyReason}
                                 </span>
-                              ) : rest && rest.daysSinceLastDuty !== null ? (
-                                <div className="font-mono text-[11px] font-semibold text-[#8CC4A7] tabular-nums">
-                                  {rest.daysSinceLastDuty}×1
-                                  {rest.lastDutyDate && (
-                                    <span className="block text-[9px] font-normal text-[#6E7E76]">
-                                      Últ: {formatShortDatePt(rest.lastDutyDate)}
-                                    </span>
-                                  )}
-                                </div>
+                              ) : rest ? (
+                                (() => {
+                                  const lastDate = rest.lastDutyDate ?? rest.lastAnyDutyDate;
+                                  const lastLabel = rest.lastDutyLabel ?? rest.lastAnyDutyLabel;
+                                  const folgaText =
+                                    rest.daysSinceLastDuty === null
+                                      ? 'Sem serviço'
+                                      : rest.daysSinceLastDuty === 0
+                                      ? '0 dias (Dobra)'
+                                      : rest.daysSinceLastDuty === 1
+                                      ? '1 dia de folga'
+                                      : `${rest.daysSinceLastDuty} dias de folga`;
+                                  const lastSummary = lastDate
+                                    ? `Últ: ${formatShortDatePt(lastDate)}${
+                                        lastLabel ? ` · ${lastLabel}` : ''
+                                      }`
+                                    : 'Sem registro anterior';
+                                  return (
+                                    <div>
+                                      <div
+                                        className={`font-mono text-[11px] font-bold tabular-nums ${
+                                          rest.daysSinceLastDuty === 0
+                                            ? 'text-[#FCA5A5]'
+                                            : 'text-[#8CC4A7]'
+                                        }`}
+                                      >
+                                        {folgaText}
+                                      </div>
+                                      <div
+                                        title={lastSummary}
+                                        className="text-[10px] text-[#A4B3AB] truncate"
+                                      >
+                                        {lastSummary}
+                                      </div>
+                                    </div>
+                                  );
+                                })()
                               ) : (
                                 <span className="inline-flex items-center gap-1 text-[10px] text-[#8CC4A7]">
                                   <Clock className="w-3 h-3" />
-                                  <span>Sem sv</span>
+                                  <span>Sem serviço</span>
                                 </span>
                               )}
                             </div>
@@ -533,17 +595,17 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
                         return (
                           <div
                             key={col.id}
-                            className="px-3 py-2.5 rounded-lg border border-[#1F2924] bg-[#0D1210] flex items-center justify-between gap-2 opacity-65"
+                            className="px-3 py-2.5 rounded-lg border border-[#47525E] bg-[repeating-linear-gradient(135deg,#2C333A_0px,#2C333A_6px,#1D2228_6px,#1D2228_12px)] flex items-center justify-between gap-2 select-none"
                           >
                             <div className="min-w-0">
-                              <div className="text-[11px] font-medium text-[#6E7E76] truncate">
+                              <div className="text-[11px] font-semibold text-[#CBD5E1] truncate">
                                 {col.label}
                               </div>
-                              <div className="text-xs font-mono font-bold text-[#6E7E76] mt-0.5">
-                                X · Sem serviço 1º BI Mec
+                              <div className="inline-flex items-center gap-1 text-[11px] font-mono font-bold text-[#94A3B8] mt-0.5">
+                                <span>X · BLOQUEADO (Sem serviço 1º BI Mec)</span>
                               </div>
                             </div>
-                            <Lock className="w-3.5 h-3.5 text-[#6E7E76] shrink-0" />
+                            <Lock className="w-4 h-4 text-[#94A3B8] shrink-0" />
                           </div>
                         );
                       }

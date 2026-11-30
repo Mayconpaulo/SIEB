@@ -97,7 +97,7 @@ service cloud.firestore {
         'id', 'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'id', 'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'scaleMode', 'blockedPeriods', 'createdAt', 'updatedAt'
+        'id', 'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'scaleMode', 'blockedPeriods', 'assignedScheduleIds', 'createdAt', 'updatedAt'
       ]) &&
       data.id == personId &&
       isValidId(data.id) &&
@@ -112,6 +112,11 @@ service cloud.firestore {
         data.blockedPeriods is list &&
         data.blockedPeriods.size() <= 20 &&
         (data.blockedPeriods.size() == 0 || data.blockedPeriods[0] is map)
+      )) &&
+      (!('assignedScheduleIds' in data) || (
+        data.assignedScheduleIds is list &&
+        data.assignedScheduleIds.size() <= 20 &&
+        (data.assignedScheduleIds.size() == 0 || data.assignedScheduleIds[0] is string)
       )) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
@@ -291,7 +296,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'scaleMode', 'blockedPeriods', 'updatedAt'
+          'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'scaleMode', 'blockedPeriods', 'assignedScheduleIds', 'updatedAt'
         ]);
 
       // Soft-deactivation only so historical duties and missions are never orphaned

@@ -49,11 +49,13 @@ import {
   type ImportRowCandidate,
   type PersonnelProfile,
   type PersonnelScaleMode,
+  type ScheduleModel,
 } from '../types/schedule';
 
 interface AdminPersonnelTabProps {
   adminToken: string;
   personnel: PersonnelProfile[];
+  schedules: ScheduleModel[];
   personnelLoaded?: boolean;
   busyMessage: string;
   setBusyMessage: (msg: string) => void;
@@ -155,6 +157,7 @@ function parsePlainTextLines(text: string): ImportRowCandidate[] {
 export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
   adminToken,
   personnel,
+  schedules,
   personnelLoaded = false,
   busyMessage,
   setBusyMessage,
@@ -175,6 +178,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
           rank: string;
           company: string;
           scaleMode: PersonnelScaleMode;
+          assignedScheduleIds?: string[];
         } | null;
       }>('personnel'),
     []
@@ -194,7 +198,20 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
     rank: string;
     company: string;
     scaleMode: PersonnelScaleMode;
-  } | null>(restoredPersonnel?.editingPerson ?? null);
+    assignedScheduleIds: string[];
+  } | null>(
+    restoredPersonnel?.editingPerson
+      ? {
+          ...restoredPersonnel.editingPerson,
+          assignedScheduleIds: restoredPersonnel.editingPerson.assignedScheduleIds ?? [],
+        }
+      : null
+  );
+
+  const scheduleById = useMemo(
+    () => new Map(schedules.map((s) => [s.id, s])),
+    [schedules]
+  );
 
   const personnelSnapshotRef = useRef({ search, statusFilter, rankFilter, editingPerson });
   personnelSnapshotRef.current = { search, statusFilter, rankFilter, editingPerson };
@@ -347,6 +364,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
             rank: editingPerson.rank,
             company: editingPerson.company,
             scaleMode: editingPerson.scaleMode,
+            assignedScheduleIds: editingPerson.assignedScheduleIds,
           },
           personnel
         );
@@ -364,6 +382,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
           rank: editingPerson.rank,
           company: editingPerson.company,
           scaleMode: editingPerson.scaleMode,
+          assignedScheduleIds: editingPerson.assignedScheduleIds,
         });
         setEditingPerson(null);
         setFeedback({
@@ -516,6 +535,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                 rank: '',
                 company: '',
                 scaleMode: 'both',
+                assignedScheduleIds: [],
               })
             }
             className="btl-btn btl-btn-primary text-xs sm:text-sm"
@@ -600,18 +620,36 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                       <td className="px-4 py-3 text-xs text-[#A4B3AB] whitespace-nowrap">
                         {p.company || '—'}
                       </td>
-                      <td className="px-4 py-3 text-xs whitespace-nowrap">
-                        <span
-                          className={
-                            mode === 'none'
-                              ? 'text-[#FCA5A5] font-medium'
-                              : mode === 'both'
-                              ? 'text-[#A4B3AB]'
-                              : 'text-[#DFBE78] font-medium'
-                          }
-                        >
-                          {SCALE_MODE_LABELS[mode]}
-                        </span>
+                      <td className="px-4 py-3 text-xs">
+                        <div className="space-y-0.5">
+                          <div
+                            className={
+                              mode === 'none'
+                                ? 'text-[#FCA5A5] font-medium whitespace-nowrap'
+                                : mode === 'both'
+                                ? 'text-[#A4B3AB] whitespace-nowrap'
+                                : 'text-[#DFBE78] font-medium whitespace-nowrap'
+                            }
+                          >
+                            {SCALE_MODE_LABELS[mode]}
+                          </div>
+                          {p.assignedScheduleIds && p.assignedScheduleIds.length > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {p.assignedScheduleIds.map((sid) => {
+                                const sch = scheduleById.get(sid);
+                                return (
+                                  <span
+                                    key={sid}
+                                    title={sch?.name ?? sid}
+                                    className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#1C1810] border border-[#63512C] text-[10px] font-semibold text-[#DFBE78]"
+                                  >
+                                    {sch?.shortCode || sch?.name || sid}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
                       </td>
                       <td className="px-4 py-3 text-xs whitespace-nowrap">
                         <span
@@ -635,6 +673,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                                 rank: p.rank,
                                 company: p.company,
                                 scaleMode: mode,
+                                assignedScheduleIds: [...(p.assignedScheduleIds ?? [])],
                               })
                             }
                             className="btl-btn btl-btn-secondary min-h-[34px] px-2.5 py-1 text-xs"
@@ -714,9 +753,9 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
               exit={{ opacity: 0, scale: 0.98, y: 4 }}
               transition={SPRING_MODAL}
               onSubmit={handleSavePerson}
-              className="w-full max-w-md btl-modal overflow-hidden"
+              className="w-full max-w-lg btl-modal overflow-hidden max-h-[92vh] flex flex-col"
             >
-              <div className="px-6 py-4 bg-[#161D1A] border-b border-[#1F2924] flex items-center justify-between">
+              <div className="px-6 py-4 bg-[#161D1A] border-b border-[#1F2924] flex items-center justify-between shrink-0">
                 <h3 className="font-display text-base font-semibold text-[#F1F5F3]">
                   {editingPerson.mode === 'create' ? 'Cadastrar Militar' : 'Editar Militar'}
                 </h3>
@@ -729,7 +768,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                 </button>
               </div>
 
-              <div className="p-6 space-y-4">
+              <div className="p-6 space-y-4 overflow-y-auto schedule-scroll flex-1">
                 <div className="grid grid-cols-2 gap-3">
                   <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
                     <span>Graduação</span>
@@ -816,9 +855,72 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                     <option value="none">Não concorre (nem Preta nem Vermelha)</option>
                   </select>
                 </label>
+
+                {/* Schedule Membership Reassignment */}
+                <div className="space-y-2 pt-2 border-t border-[#1F2924]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#C8D4CD]">
+                      Escala(s) a que pertence
+                    </span>
+                    {editingPerson.assignedScheduleIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingPerson({ ...editingPerson, assignedScheduleIds: [] })
+                        }
+                        className="text-[11px] text-[#DFBE78] hover:underline cursor-pointer"
+                      >
+                        Voltar ao automático
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-[#A4B3AB] leading-relaxed">
+                    {editingPerson.assignedScheduleIds.length === 0
+                      ? 'Automático pela graduação. Marque uma ou mais escalas abaixo para transferir este militar (ex: mover um 3º Sgt para Adjunto).'
+                      : 'Este militar aparecerá exclusivamente nas escalas marcadas abaixo, deixando a escala padrão da graduação.'}
+                  </p>
+                  <div className="max-h-44 overflow-y-auto schedule-scroll rounded-lg border border-[#1F2924] bg-[#0D1210] divide-y divide-[#1C2521]">
+                    {schedules.map((sch) => {
+                      const checked = editingPerson.assignedScheduleIds.includes(sch.id);
+                      return (
+                        <label
+                          key={sch.id}
+                          className={`px-3 py-2 flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
+                            checked
+                              ? 'bg-[#13281E] text-[#F1F5F3]'
+                              : 'text-[#C8D4CD] hover:bg-[#161D1A]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                const nextIds = e.target.checked
+                                  ? [...editingPerson.assignedScheduleIds, sch.id]
+                                  : editingPerson.assignedScheduleIds.filter((id) => id !== sch.id);
+                                setEditingPerson({
+                                  ...editingPerson,
+                                  assignedScheduleIds: nextIds,
+                                });
+                              }}
+                              className="rounded border-[#374840] accent-[#C8A45D] shrink-0"
+                            />
+                            <span className="truncate font-medium">{sch.name}</span>
+                          </div>
+                          {sch.shortCode && (
+                            <span className="font-mono text-[10px] text-[#6E7E76] shrink-0">
+                              {sch.shortCode}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
 
-              <div className="px-6 py-4 bg-[#0D1210] border-t border-[#1F2924] flex justify-end gap-2.5">
+              <div className="px-6 py-4 bg-[#0D1210] border-t border-[#1F2924] flex justify-end gap-2.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => setEditingPerson(null)}

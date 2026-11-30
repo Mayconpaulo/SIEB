@@ -48,6 +48,10 @@ interface DynamicMatrixViewProps {
   calendarDays?: Record<string, CalendarDayOverride>;
   todayIso: string;
   isAdmin?: boolean;
+  initialScheduleId?: string;
+  initialYear?: number;
+  initialMonth0?: number;
+  compactModal?: boolean;
   onSaveDayScale?: (date: string, isRedScale: boolean, holidayLabel: string) => Promise<void>;
   onSavePersonScaleMode?: (
     person: PersonnelProfile,
@@ -73,7 +77,7 @@ const MONTH_NAMES_PT = [
 const SCALE_MODE_OPTIONS: PersonnelScaleMode[] = ['both', 'black_only', 'red_only', 'none'];
 
 const BLOCKED_CELL_CLASS =
-  'bg-[repeating-linear-gradient(135deg,rgba(148,163,184,0.18)_0px,rgba(148,163,184,0.18)_4px,rgba(15,23,20,0.68)_4px,rgba(15,23,20,0.68)_8px)]';
+  'bg-[repeating-linear-gradient(135deg,#2C333A_0px,#2C333A_5px,#1D2228_5px,#1D2228_10px)]';
 
 function getCellBadgeStyle(code: ActivityCode): string {
   switch (code) {
@@ -86,7 +90,7 @@ function getCellBadgeStyle(code: ActivityCode): string {
     case 'R':
       return 'bg-[#102431] text-[#7DD3FC] border-[#275776]';
     case 'X':
-      return `${BLOCKED_CELL_CLASS} text-[#6E7E76] border-[#28352F]`;
+      return `${BLOCKED_CELL_CLASS} text-[#CBD5E1] border-[#47525E]`;
     default:
       return 'bg-transparent text-[#4B5A53] border-transparent';
   }
@@ -124,6 +128,10 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
   calendarDays,
   todayIso,
   isAdmin = false,
+  initialScheduleId,
+  initialYear,
+  initialMonth0,
+  compactModal = false,
   onSaveDayScale,
   onSavePersonScaleMode,
 }) => {
@@ -134,23 +142,25 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
 
   const restoredMatrix = useMemo(
     () =>
-      getRestoredSlice<{
-        activeSheet?: MatrixSheetId;
-        activeScheduleId?: string;
-        activeColumnId?: string;
-        periodMode?: 'month' | 'custom';
-        selectedYear?: number;
-        selectedMonth0?: number;
-        customStart?: string;
-        customEnd?: string;
-        searchQuery?: string;
-        rankFilter?: string;
-        companyFilter?: string;
-        mobileDisplay?: 'grid' | 'cards';
-        inspectedPersonId?: { personId: string; focusDate?: string } | null;
-        editingDay?: { date: string; isRedScale: boolean; holidayLabel: string } | null;
-      }>('matrix'),
-    []
+      compactModal
+        ? null
+        : getRestoredSlice<{
+            activeSheet?: MatrixSheetId;
+            activeScheduleId?: string;
+            activeColumnId?: string;
+            periodMode?: 'month' | 'custom';
+            selectedYear?: number;
+            selectedMonth0?: number;
+            customStart?: string;
+            customEnd?: string;
+            searchQuery?: string;
+            rankFilter?: string;
+            companyFilter?: string;
+            mobileDisplay?: 'grid' | 'cards';
+            inspectedPersonId?: { personId: string; focusDate?: string } | null;
+            editingDay?: { date: string; isRedScale: boolean; holidayLabel: string } | null;
+          }>('matrix'),
+    [compactModal]
   );
 
   const safeInitialSheet: MatrixSheetId = useMemo(() => {
@@ -163,20 +173,39 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
 
   const [activeSheet, setActiveSheet] = useState<MatrixSheetId>(safeInitialSheet);
   const [activeScheduleId, setActiveScheduleId] = useState<string>(
-    restoredMatrix?.activeScheduleId ?? schedules[0]?.id ?? ''
+    initialScheduleId ?? restoredMatrix?.activeScheduleId ?? schedules[0]?.id ?? ''
   );
   const [activeColumnId, setActiveColumnId] = useState<string>(
     restoredMatrix?.activeColumnId ?? 'all'
   );
   const [periodMode, setPeriodMode] = useState<'month' | 'custom'>(
-    restoredMatrix?.periodMode ?? 'month'
+    compactModal ? 'month' : restoredMatrix?.periodMode ?? 'month'
   );
   const [selectedYear, setSelectedYear] = useState<number>(
-    restoredMatrix?.selectedYear ?? initialDate.year
+    initialYear ?? restoredMatrix?.selectedYear ?? initialDate.year
   );
   const [selectedMonth0, setSelectedMonth0] = useState<number>(
-    restoredMatrix?.selectedMonth0 ?? initialDate.month0
+    initialMonth0 ?? restoredMatrix?.selectedMonth0 ?? initialDate.month0
   );
+
+  useEffect(() => {
+    if (compactModal && initialScheduleId && schedules.some((s) => s.id === initialScheduleId)) {
+      setActiveScheduleId(initialScheduleId);
+      setActiveColumnId('all');
+    }
+  }, [compactModal, initialScheduleId, schedules]);
+
+  useEffect(() => {
+    if (compactModal && typeof initialYear === 'number') {
+      setSelectedYear(initialYear);
+    }
+  }, [compactModal, initialYear]);
+
+  useEffect(() => {
+    if (compactModal && typeof initialMonth0 === 'number') {
+      setSelectedMonth0(initialMonth0);
+    }
+  }, [compactModal, initialMonth0]);
 
   const initialRange = useMemo(
     () => getMonthDateRange(initialDate.year, initialDate.month0),
@@ -284,7 +313,10 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
     editingDay,
   };
 
-  useEffect(() => registerSnapshotProvider('matrix', () => matrixSnapshotRef.current), []);
+  useEffect(() => {
+    if (compactModal) return;
+    return registerSnapshotProvider('matrix', () => matrixSnapshotRef.current);
+  }, [compactModal]);
 
   const sheetCounts = useMemo(() => {
     const activePersonnel = personnel.filter((p) => p.active);

@@ -57,6 +57,49 @@ export default function App() {
   const todayIso = useMemo(() => getTodayIsoLocal(), []);
   const restoredApp = useMemo(() => getRestoredSlice<AppRestoredState>('app'), []);
 
+  const standaloneFolgaParams = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('view') !== 'folga') return null;
+    const yearRaw = Number(params.get('year'));
+    const monthRaw = Number(params.get('month'));
+    return {
+      scheduleId: params.get('schedule') || undefined,
+      year: Number.isFinite(yearRaw) && yearRaw >= 2020 ? yearRaw : undefined,
+      month0:
+        Number.isFinite(monthRaw) && monthRaw >= 1 && monthRaw <= 12
+          ? monthRaw - 1
+          : undefined,
+    };
+  }, []);
+
+  const [syncedDraftEntries, setSyncedDraftEntries] = useState<
+    Record<string, ScheduleEntry[]> | null
+  >(null);
+  const [syncedScheduleId, setSyncedScheduleId] = useState<string | undefined>(
+    standaloneFolgaParams?.scheduleId
+  );
+
+  useEffect(() => {
+    if (!standaloneFolgaParams || typeof BroadcastChannel === 'undefined') return;
+    document.title = 'SIEB · Planilha de Folga (2ª Tela)';
+    const channel = new BroadcastChannel('sieb-live-sync');
+    const handleMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'LIVE_ENTRIES' && event.data.entriesBySchedule) {
+        setSyncedDraftEntries(event.data.entriesBySchedule);
+        if (event.data.activeScheduleId) {
+          setSyncedScheduleId(event.data.activeScheduleId);
+        }
+      }
+    };
+    channel.addEventListener('message', handleMessage);
+    channel.postMessage({ type: 'REQUEST_SYNC' });
+    return () => {
+      channel.removeEventListener('message', handleMessage);
+      channel.close();
+    };
+  }, [standaloneFolgaParams]);
+
   const [activeView, setActiveView] = useState<AppView>(restoredApp?.activeView ?? 'home');
   const [schedules, setSchedules] = useState<ScheduleModel[]>(INITIAL_SCHEDULES);
   const [isCloudSynced, setIsCloudSynced] = useState(false);
@@ -266,6 +309,54 @@ export default function App() {
     setSearchSeedQuery(initialQuery);
     handleNavigate('search');
   };
+
+  if (standaloneFolgaParams) {
+    const mergedEntries = syncedDraftEntries
+      ? { ...entriesBySchedule, ...syncedDraftEntries }
+      : entriesBySchedule;
+    return (
+      <MotionConfig reducedMotion="user">
+        <ErrorBoundary>
+          <div className="min-h-screen flex flex-col bg-[#0A0D0C] text-[#E4EAE6]">
+            <header className="sticky top-0 z-30 px-4 sm:px-6 py-3 bg-[#111614] border-b border-[#28352F] flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="font-display text-sm sm:text-base font-semibold text-[#F1F5F3] truncate">
+                  SIEB · Planilha de Folga (2ª Tela)
+                </div>
+                <div className="text-[11px] text-[#8CC4A7] truncate">
+                  {syncedDraftEntries
+                    ? 'Sincronizada em tempo real com a janela principal'
+                    : 'Dados em tempo real do batalhão'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => window.close()}
+                className="btl-btn btl-btn-secondary min-h-[34px] px-3 py-1 text-xs shrink-0"
+              >
+                Fechar janela
+              </button>
+            </header>
+            <main className="flex-1 w-full px-4 sm:px-6 py-5">
+              <DynamicMatrixView
+                personnel={personnel}
+                schedules={schedules}
+                entriesBySchedule={mergedEntries}
+                missions={missions}
+                calendarDays={calendarDays}
+                todayIso={todayIso}
+                isAdmin
+                compactModal
+                initialScheduleId={syncedScheduleId ?? standaloneFolgaParams.scheduleId}
+                initialYear={standaloneFolgaParams.year}
+                initialMonth0={standaloneFolgaParams.month0}
+              />
+            </main>
+          </div>
+        </ErrorBoundary>
+      </MotionConfig>
+    );
+  }
 
   return (
     <MotionConfig reducedMotion="user">

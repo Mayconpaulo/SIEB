@@ -452,6 +452,29 @@ export function getEligibleRanksForSchedule(schedule: ScheduleModel): readonly s
 }
 
 /**
+ * Determines whether a soldier belongs to a specific schedule:
+ * - If the soldier has explicit `assignedScheduleIds` set (e.g. a 3º Sgt reassigned to Adjunto),
+ *   they belong ONLY to those assigned schedules (not their default rank schedule).
+ * - Otherwise, falls back to automatic rank eligibility via `getEligibleRanksForSchedule`.
+ */
+export function doesPersonBelongToSchedule(
+  person: Pick<PersonnelProfile, 'rank' | 'assignedScheduleIds'>,
+  schedule: ScheduleModel
+): boolean {
+  const custom = person.assignedScheduleIds;
+  if (custom && custom.length > 0) {
+    return custom.includes(schedule.id);
+  }
+  const eligibleRanks = getEligibleRanksForSchedule(schedule);
+  if (!eligibleRanks || eligibleRanks.length === 0) return true;
+  const normRank = normalizeRankLabel(person.rank);
+  return (
+    eligibleRanks.includes(person.rank) ||
+    (Boolean(normRank) && eligibleRanks.includes(normRank))
+  );
+}
+
+/**
  * Deduplication lookup: checks whether a candidate military profile already exists
  * in the centralized personnel base without collapsing distinct soldiers who share a warName.
  */
@@ -1168,17 +1191,26 @@ export function buildDynamicMatrix(params: {
     }
 
     if (targetScheduleId) {
-      const assignedHere = everAssignedInTargetSchedule.has(person.id);
-      if (!assignedHere) {
-        if (scheduleInferredRanks && scheduleInferredRanks.length > 0) {
-          const normRank = normalizeRankLabel(person.rank);
-          const rankMatches =
-            scheduleInferredRanks.includes(person.rank) ||
-            (Boolean(normRank) && scheduleInferredRanks.includes(normRank));
-          if (!rankMatches) return false;
-        } else if (everAssignedInTargetSchedule.size > 0) {
-          // For mixed/custom schedules that already have assigned personnel, focus on them
+      const customSchedules = person.assignedScheduleIds;
+      const hasCustomAssignment = Boolean(customSchedules && customSchedules.length > 0);
+      if (hasCustomAssignment) {
+        const explicitlyHere = customSchedules!.includes(targetScheduleId);
+        if (!explicitlyHere && !hasHistoryInPeriod) {
           return false;
+        }
+      } else {
+        const assignedHere = everAssignedInTargetSchedule.has(person.id);
+        if (!assignedHere) {
+          if (scheduleInferredRanks && scheduleInferredRanks.length > 0) {
+            const normRank = normalizeRankLabel(person.rank);
+            const rankMatches =
+              scheduleInferredRanks.includes(person.rank) ||
+              (Boolean(normRank) && scheduleInferredRanks.includes(normRank));
+            if (!rankMatches) return false;
+          } else if (everAssignedInTargetSchedule.size > 0) {
+            // For mixed/custom schedules that already have assigned personnel, focus on them
+            return false;
+          }
         }
       }
     }
@@ -1356,6 +1388,8 @@ export function computeRestOrderCandidates(params: {
   entriesBySchedule: Record<string, ScheduleEntry[]>;
   missions: MissionRecord[];
   calendarDays?: Record<string, CalendarDayOverride>;
+  schedules?: ScheduleModel[];
+  schedule?: ScheduleModel | null;
   targetDate: string;
   isRedScale: boolean;
   query?: string;
@@ -1367,6 +1401,8 @@ export function computeRestOrderCandidates(params: {
     entriesBySchedule,
     missions,
     calendarDays,
+    schedules = [],
+    schedule = null,
     targetDate,
     isRedScale,
     query = '',
@@ -1379,26 +1415,43 @@ export function computeRestOrderCandidates(params: {
     (p) => p.active && !excludeSet.has(p.id) && !isEnlistedSoldierRank(p.rank)
   );
 
+  // Column label lookup so we can display the exact name of the soldier's last duty
+  const colLabelByKey = new Map<string, string>();
+  for (const s of schedules) {
+    for (const c of s.columns) {
+      colLabelByKey.set(`${s.id}::${c.id}`, c.label);
+    }
+  }
+  if (schedule) {
+    for (const c of schedule.columns) {
+      colLabelByKey.set(`${schedule.id}::${c.id}`, c.label);
+    }
+  }
+
   // Track historical duty stats strictly before targetDate + same-day conflicts
   const lastSameScaleDateByPerson = new Map<string, string>();
+  const lastSameScaleLabelByPerson = new Map<string, string>();
   const lastAnyDutyDateByPerson = new Map<string, string>();
+  const lastAnyDutyLabelByPerson = new Map<string, string>();
   const sameScaleCountByPerson = new Map<string, number>();
   const busyReasonByPerson = new Map<string, string>();
 
-  for (const entries of Object.values(entriesBySchedule)) {
+  for (const [schedId, entries] of Object.entries(entriesBySchedule)) {
     for (const entry of entries) {
       const override = calendarDays?.[entry.date];
       const entryIsRed = override ? override.isRedScale : entry.isRedScale;
 
-      for (const rawVal of Object.values(entry.assignments)) {
+      for (const [colId, rawVal] of Object.entries(entry.assignments)) {
         const { effective } = extractMilitaryMentionsFromCell(String(rawVal ?? ''));
         if (!effective) continue;
         const matched = findMatchingPersonnel(effective, activePool);
         if (!matched) continue;
 
+        const dutyLabel = colLabelByKey.get(`${schedId}::${colId}`) ?? colId;
+
         if (entry.date === targetDate) {
           if (!busyReasonByPerson.has(matched.id)) {
-            busyReasonByPerson.set(matched.id, 'Já escalado no dia');
+            busyReasonByPerson.set(matched.id, `Escalado (${dutyLabel})`);
           }
           continue;
         }
@@ -1407,6 +1460,7 @@ export function computeRestOrderCandidates(params: {
           const prevAny = lastAnyDutyDateByPerson.get(matched.id);
           if (!prevAny || entry.date > prevAny) {
             lastAnyDutyDateByPerson.set(matched.id, entry.date);
+            lastAnyDutyLabelByPerson.set(matched.id, dutyLabel);
           }
           if (entryIsRed === isRedScale) {
             sameScaleCountByPerson.set(
@@ -1416,6 +1470,7 @@ export function computeRestOrderCandidates(params: {
             const prevSame = lastSameScaleDateByPerson.get(matched.id);
             if (!prevSame || entry.date > prevSame) {
               lastSameScaleDateByPerson.set(matched.id, entry.date);
+              lastSameScaleLabelByPerson.set(matched.id, dutyLabel);
             }
           }
         }
@@ -1443,9 +1498,15 @@ export function computeRestOrderCandidates(params: {
     const list: { candidate: RestOrderCandidate; matchScore: number }[] = [];
 
     for (const person of activePool) {
-      // Honor chip rankFilter unless the user explicitly typed a rank in the text box (e.g. "Cb P")
-      if (!hasExplicitTypedRank && rankFilter !== 'all' && person.rank !== rankFilter) {
-        continue;
+      // Honor schedule or chip rankFilter unless the user explicitly typed a rank in the text box (e.g. "Cb P")
+      if (!hasExplicitTypedRank) {
+        if (rankFilter === 'schedule' && schedule) {
+          if (!doesPersonBelongToSchedule(person, schedule)) {
+            continue;
+          }
+        } else if (rankFilter !== 'all' && rankFilter !== 'schedule' && person.rank !== rankFilter) {
+          continue;
+        }
       }
 
       let matchScore = 1;
@@ -1457,8 +1518,10 @@ export function computeRestOrderCandidates(params: {
       const eligibility = isPersonEligibleForScale(person, isRedScale);
       const busyReason = busyReasonByPerson.get(person.id);
       const lastDutyDate = lastSameScaleDateByPerson.get(person.id) ?? null;
+      const lastDutyLabel = lastSameScaleLabelByPerson.get(person.id) ?? null;
       const lastAnyDutyDate = lastAnyDutyDateByPerson.get(person.id) ?? null;
-      // Exact full days off between lastDutyDate and targetDate (e.g. duty Day 10 -> target Day 14 = 3 full rest days = 3x1)
+      const lastAnyDutyLabel = lastAnyDutyLabelByPerson.get(person.id) ?? null;
+      // Exact full days off between lastDutyDate and targetDate (e.g. duty Day 10 -> target Day 14 = 3 full rest days)
       const daysSinceLastDuty = lastDutyDate
         ? Math.max(0, diffIsoDays(targetDate, lastDutyDate) - 1)
         : null;
@@ -1473,8 +1536,10 @@ export function computeRestOrderCandidates(params: {
           busyReason,
           daysSinceLastDuty,
           lastDutyDate,
+          lastDutyLabel,
           totalDutiesOnScale: sameScaleCountByPerson.get(person.id) ?? 0,
           lastAnyDutyDate,
+          lastAnyDutyLabel,
         },
       });
     }

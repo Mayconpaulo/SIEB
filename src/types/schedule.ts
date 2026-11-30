@@ -67,6 +67,7 @@ export interface PersonnelProfile {
   seniorityOrder?: number; // 1-based official battalion seniority order (antiguidade)
   scaleMode?: PersonnelScaleMode; // Defaults to 'both' when omitted on legacy records
   blockedPeriods?: BlockedPeriod[]; // Specific date intervals where soldier cannot pull duty
+  assignedScheduleIds?: string[]; // Explicit schedule IDs this soldier belongs to (overrides default rank grouping)
   createdAt?: string;
   updatedAt?: string;
 }
@@ -141,8 +142,10 @@ export interface RestOrderCandidate {
   busyReason?: string;
   daysSinceLastDuty: number | null; // null = never pulled this scale (most rested!)
   lastDutyDate: string | null;
+  lastDutyLabel?: string | null;
   totalDutiesOnScale: number;
   lastAnyDutyDate: string | null;
+  lastAnyDutyLabel?: string | null;
 }
 
 export interface MatrixPersonnelRow {
@@ -249,6 +252,7 @@ export const BLUEPRINT_LIMITS = {
   MAX_LOCATION_LEN: 120,
   MAX_REASON_LEN: 120,
   MAX_MISSION_PERSONNEL: 100,
+  MAX_ASSIGNED_SCHEDULES: 20,
   MAX_SUMMARY_LEN: 240,
   MAX_DETAILS_LEN: 1000,
 } as const;

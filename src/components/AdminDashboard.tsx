@@ -18,6 +18,7 @@ import {
   History,
   Layers,
   Lock,
+  MonitorUp,
   Pencil,
   Plus,
   RefreshCw,
@@ -110,6 +111,7 @@ import { AdminPersonnelTab } from './AdminPersonnelTab';
 import { AdminUsersTab } from './AdminUsersTab';
 import { AuditHistoryView } from './AuditHistoryView';
 import { DynamicMatrixView } from './DynamicMatrixView';
+import { FolgaTablePopupModal } from './FolgaTablePopupModal';
 import { GuesImportModal } from './GuesImportModal';
 import { MultiAssignSeniorityModal } from './MultiAssignSeniorityModal';
 import { PersonnelAutocompleteInput } from './PersonnelAutocompleteInput';
@@ -277,9 +279,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [filterDateFrom, setFilterDateFrom] = useState('');
   const [filterDateTo, setFilterDateTo] = useState('');
 
-  // Multi-Assign by Seniority modal & GUEs PDF Import modal
+  // Multi-Assign by Seniority modal, GUEs PDF Import modal & Folga Pop-up / 2nd Monitor modal
   const [multiAssignDate, setMultiAssignDate] = useState<string | null>(null);
   const [showGuesImportModal, setShowGuesImportModal] = useState(false);
+  const [showFolgaPopup, setShowFolgaPopup] = useState(false);
 
   useEffect(() => subscribeGoogleAccessToken(setGoogleTokenState), []);
 
@@ -687,6 +690,46 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         : entriesBySchedule,
     [entriesBySchedule, selectedSchedule, draftEntries]
   );
+
+  // Sync live unsaved schedule edits to any standalone 2nd-monitor (?view=folga) tab via BroadcastChannel
+  const liveSyncRef = useRef({
+    entriesBySchedule: liveEntriesBySchedule,
+    activeScheduleId: selectedSchedule?.id ?? '',
+  });
+  liveSyncRef.current = {
+    entriesBySchedule: liveEntriesBySchedule,
+    activeScheduleId: selectedSchedule?.id ?? '',
+  };
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel('sieb-live-sync');
+    const handleMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'REQUEST_SYNC') {
+        channel.postMessage({
+          type: 'LIVE_ENTRIES',
+          entriesBySchedule: liveSyncRef.current.entriesBySchedule,
+          activeScheduleId: liveSyncRef.current.activeScheduleId,
+        });
+      }
+    };
+    channel.addEventListener('message', handleMessage);
+    return () => {
+      channel.removeEventListener('message', handleMessage);
+      channel.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel('sieb-live-sync');
+    channel.postMessage({
+      type: 'LIVE_ENTRIES',
+      entriesBySchedule: liveEntriesBySchedule,
+      activeScheduleId: selectedSchedule?.id ?? '',
+    });
+    channel.close();
+  }, [liveEntriesBySchedule, selectedSchedule?.id]);
 
   const availablePersonnelRanks = useMemo(
     () => Array.from(new Set(personnel.filter((p) => p.active).map((p) => p.rank).filter(Boolean))),
@@ -1346,6 +1389,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <CalendarPlus className="w-4 h-4 text-[#DFBE78]" />
                   <span>Criar novo período</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowFolgaPopup(true)}
+                  title="Abrir planilha completa de folga em pop-up ou destacar para uma 2ª tela"
+                  className="btl-btn btl-btn-secondary min-h-[40px] px-3.5 py-1.5 text-xs sm:text-sm"
+                >
+                  <MonitorUp className="w-4 h-4 text-[#8CC4A7]" />
+                  <span>Folgas (Pop-up / 2ª tela)</span>
+                </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
@@ -1584,6 +1637,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     ) : (
                       filteredDraftEntries.map((entry) => {
                         const isDirty = modifiedDatesSet.has(entry.date);
+                        const openColumnsCount = selectedSchedule.columns.filter(
+                          (col) => !isNoServiceMarker(entry.assignments[col.id] ?? '')
+                        ).length;
+                        const allColumnsLocked = openColumnsCount === 0;
+                        const partiallyLocked =
+                          openColumnsCount > 0 &&
+                          openColumnsCount < selectedSchedule.columns.length;
                         return (
                           <tr
                             key={entry.date}
@@ -1608,12 +1668,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <div className="flex items-center gap-1.5">
                                   <button
                                     type="button"
-                                    title="Escalar vários militares neste dia por antiguidade"
+                                    disabled={allColumnsLocked}
+                                    title={
+                                      allColumnsLocked
+                                        ? 'Todas as vagas desta data estão bloqueadas com X (sem serviço)'
+                                        : `Escalar até ${openColumnsCount} militar(es) por antiguidade nesta data`
+                                    }
                                     aria-label={`Escalar por antiguidade em ${entry.date}`}
-                                    onClick={() => setMultiAssignDate(entry.date)}
-                                    className="inline-flex items-center justify-center w-7 h-7 rounded-md bg-[#13281E] hover:bg-[#1A392A] border border-[#2D6248] text-[#DFBE78] transition-colors cursor-pointer shrink-0"
+                                    onClick={() => !allColumnsLocked && setMultiAssignDate(entry.date)}
+                                    className={`inline-flex items-center justify-center gap-0.5 h-7 rounded-md border transition-colors shrink-0 ${
+                                      allColumnsLocked
+                                        ? 'w-7 bg-[#1D2228] border-[#47525E] text-[#64748B] cursor-not-allowed'
+                                        : partiallyLocked
+                                        ? 'px-1.5 bg-[#13281E] hover:bg-[#1A392A] border-[#2D6248] text-[#DFBE78] cursor-pointer'
+                                        : 'w-7 bg-[#13281E] hover:bg-[#1A392A] border-[#2D6248] text-[#DFBE78] cursor-pointer'
+                                    }`}
                                   >
-                                    <Users className="w-3.5 h-3.5" />
+                                    {allColumnsLocked ? (
+                                      <Lock className="w-3 h-3" />
+                                    ) : (
+                                      <>
+                                        <Users className="w-3.5 h-3.5" />
+                                        {partiallyLocked && (
+                                          <span className="font-mono text-[10px] font-bold leading-none">
+                                            {openColumnsCount}
+                                          </span>
+                                        )}
+                                      </>
+                                    )}
                                   </button>
                                   <span
                                     className={`font-mono text-xs font-semibold tabular-nums ${
@@ -1685,18 +1767,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               return (
                                 <td
                                   key={col.id}
-                                  className="px-2 py-1.5 border-r border-[#1C2521]"
+                                  className={`px-2 py-1.5 border-r ${
+                                    isLockedNoService
+                                      ? 'bg-[repeating-linear-gradient(135deg,#2C333A_0px,#2C333A_6px,#1D2228_6px,#1D2228_12px)] border-[#47525E]'
+                                      : 'border-[#1C2521]'
+                                  }`}
                                 >
                                   {isLockedNoService ? (
                                     <div
-                                      title="Dia sem serviço do 1º BI Mec (Es) — bloqueado conforme Escala GUEs"
-                                      className="group w-full min-h-[36px] px-2.5 py-1 rounded-md border border-[#1F2924] bg-[#0B0F0D] flex items-center justify-between gap-2 select-none"
+                                      title="Dia bloqueado — sem serviço do 1º BI Mec (Es) conforme Escala GUEs"
+                                      className="group w-full min-h-[36px] px-2.5 py-1 rounded-md border border-[#5B6774] bg-[#1E242B]/90 flex items-center justify-between gap-2 select-none"
                                     >
-                                      <span className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-[#6E7E76]">
-                                        <Lock className="w-3 h-3 text-[#4B5A53]" />
+                                      <span className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-[#CBD5E1]">
+                                        <Lock className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
                                         <span>X</span>
-                                        <span className="font-sans text-[10px] font-normal text-[#4B5A53]">
-                                          Sem serviço
+                                        <span className="font-sans text-[10px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+                                          Bloqueado
                                         </span>
                                       </span>
                                       <button
@@ -1704,9 +1790,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         onClick={() => updateDraftCell(entry.date, col.id, '')}
                                         title="Liberar esta célula manualmente"
                                         aria-label={`Liberar ${col.label} em ${entry.date}`}
-                                        className="opacity-35 group-hover:opacity-100 p-1 rounded text-[#A4B3AB] hover:text-[#DFBE78] hover:bg-[#161D1A] transition-all cursor-pointer"
+                                        className="opacity-65 group-hover:opacity-100 p-1 rounded text-[#CBD5E1] hover:text-[#DFBE78] hover:bg-[#2C333A] transition-all cursor-pointer"
                                       >
-                                        <Unlock className="w-3 h-3" />
+                                        <Unlock className="w-3.5 h-3.5" />
                                       </button>
                                     </div>
                                   ) : parsedCell.isSwap && parsedCell.substituteLabel ? (
@@ -1741,12 +1827,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                           targetDate: entry.date,
                                           isRedScale: entry.isRedScale,
                                           entriesBySchedule: liveEntriesBySchedule,
+                                          schedule: selectedSchedule,
+                                          schedules,
                                           missions,
                                           calendarDays,
                                           defaultRankFilter: inferRankFilterFromScheduleContext(
                                             `${selectedSchedule.name} ${col.label}`,
                                             availablePersonnelRanks
                                           ),
+                                          onOpenFullFolga: () => setShowFolgaPopup(true),
                                         }}
                                         onChange={(nextVal) =>
                                           updateDraftCell(entry.date, col.id, nextVal)
@@ -1872,6 +1961,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <AdminPersonnelTab
               adminToken={adminToken}
               personnel={personnel}
+              schedules={schedules}
               personnelLoaded={personnelLoaded}
               busyMessage={busyMessage}
               setBusyMessage={setBusyMessage}
@@ -2705,12 +2795,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       targetDate: editingSwapCell.date,
                       isRedScale: editingSwapCell.isRedScale,
                       entriesBySchedule: liveEntriesBySchedule,
+                      schedule: selectedSchedule,
+                      schedules,
                       missions,
                       calendarDays,
                       defaultRankFilter: inferRankFilterFromScheduleContext(
                         `${selectedSchedule.name} ${editingSwapCell.colLabel}`,
                         availablePersonnelRanks
                       ),
+                      onOpenFullFolga: () => setShowFolgaPopup(true),
                     }}
                     onChange={(nextVal) =>
                       setEditingSwapCell({ ...editingSwapCell, scheduledValue: nextVal })
@@ -2829,12 +2922,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         isOpen={Boolean(multiAssignEntry)}
         onClose={() => setMultiAssignDate(null)}
         schedule={selectedSchedule}
+        schedules={schedules}
         entry={multiAssignEntry}
         personnel={personnel}
         entriesBySchedule={liveEntriesBySchedule}
         missions={missions}
         calendarDays={calendarDays}
         onApply={applyMultiAssignPatch}
+        onOpenFullFolga={() => setShowFolgaPopup(true)}
+      />
+
+      {/* Full Folga Table Pop-Up + Second-Monitor Pop-Out */}
+      <FolgaTablePopupModal
+        isOpen={showFolgaPopup}
+        onClose={() => setShowFolgaPopup(false)}
+        personnel={personnel}
+        schedules={schedules}
+        entriesBySchedule={liveEntriesBySchedule}
+        missions={missions}
+        calendarDays={calendarDays}
+        todayIso={todayIso}
+        activeScheduleId={selectedSchedule?.id}
+        activeYear={filterYear !== 'all' ? Number(filterYear) : undefined}
+        activeMonth0={filterMonth !== 'all' ? Number(filterMonth) - 1 : undefined}
+        onSaveDayScale={handleSaveMatrixDayScale}
+        onSavePersonScaleMode={handleSaveMatrixPersonScaleMode}
       />
 
       {/* GUEs Monthly Schedule Document Import Modal */}
