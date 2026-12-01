@@ -493,7 +493,10 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
                     <div className="space-y-2">
                       <h4 className="text-xs font-semibold text-[#C8D4CD] flex items-center gap-1.5">
                         <CalendarDays className="w-3.5 h-3.5 text-[#DFBE78]" />
-                        <span>Abas lidas (Nov/Dez 2026)</span>
+                        <span>
+                          Abas lidas (Nov/Dez 2026): {preview.tabs.length} de{' '}
+                          {preview.totalTabsScanned} aba(s) da planilha
+                        </span>
                       </h4>
                       <div className="rounded-xl border border-[#1F2924] bg-[#111614] divide-y divide-[#1C2521]">
                         {preview.tabs.map((tab) => (
@@ -507,6 +510,23 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
                               {tab.dutiesCount} SV · {tab.folgasCount} folgas ·{' '}
                               {tab.vacationSoldiersCount} férias
                             </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Skipped tabs diagnostic */}
+                  {preview.skippedTabs.length > 0 && (
+                    <div className="rounded-xl border border-[#24322B] bg-[#0D1210] p-3.5 text-xs space-y-1.5">
+                      <div className="font-semibold text-[#A4B3AB]">
+                        Abas sem dados de Nov/Dez 2026 ({preview.skippedTabs.length}):
+                      </div>
+                      <div className="space-y-1 text-[11px] text-[#8E9E95]">
+                        {preview.skippedTabs.map((st) => (
+                          <div key={st.tabTitle}>
+                            <span className="font-semibold text-[#C8D4CD]">{st.tabTitle}:</span>{' '}
+                            {st.reason}
                           </div>
                         ))}
                       </div>
@@ -557,19 +577,15 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
 
                   {/* Unmatched warning */}
                   {preview.unmatchedNames.length > 0 && (
-                    <div className="rounded-xl border border-[#63512C] bg-[#1C1810] p-3.5 text-xs space-y-1">
+                    <div className="rounded-xl border border-[#63512C] bg-[#1C1810] p-3.5 text-xs space-y-1.5">
                       <div className="font-semibold text-[#DFBE78]">
                         {preview.unmatchedNames.length} nome(s) da planilha não encontrado(s) no efetivo:
                       </div>
-                      <p className="text-[11px] text-[#C8D4CD] leading-relaxed">
+                      <div className="max-h-32 overflow-y-auto schedule-scroll text-[11px] text-[#C8D4CD] leading-relaxed">
                         {preview.unmatchedNames
-                          .slice(0, 12)
                           .map((u) => `${u.rawName} (${u.tabTitle})`)
                           .join(', ')}
-                        {preview.unmatchedNames.length > 12
-                          ? ` e mais ${preview.unmatchedNames.length - 12}...`
-                          : ''}
-                      </p>
+                      </div>
                     </div>
                   )}
                 </div>

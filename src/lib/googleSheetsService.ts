@@ -180,8 +180,118 @@ function addDaysIso(dateIso: string, deltaDays: number): string {
   return `${yy}-${mm}-${dd}`;
 }
 
-/** Converts an Excel/Sheets date value (Date, serial number, DD/MM/YYYY, YYYY-MM-DD) to YYYY-MM-DD */
-function serialToIsoDate(val: unknown, fallbackYear?: number): string | null {
+const MONTH_TOKEN_MAP: Record<string, number> = {
+  JAN: 1,
+  JANEIRO: 1,
+  JANUARY: 1,
+  FEV: 2,
+  FEB: 2,
+  FEVEREIRO: 2,
+  FEBRUARY: 2,
+  MAR: 3,
+  MARCO: 3,
+  MARCH: 3,
+  ABR: 4,
+  APR: 4,
+  ABRIL: 4,
+  APRIL: 4,
+  MAI: 5,
+  MAY: 5,
+  MAIO: 5,
+  JUN: 6,
+  JUNHO: 6,
+  JUNE: 6,
+  JUL: 7,
+  JULHO: 7,
+  JULY: 7,
+  AGO: 8,
+  AUG: 8,
+  AGOSTO: 8,
+  AUGUST: 8,
+  SET: 9,
+  SEP: 9,
+  SEPT: 9,
+  SETEMBRO: 9,
+  SEPTEMBER: 9,
+  OUT: 10,
+  OCT: 10,
+  OUTUBRO: 10,
+  OCTOBER: 10,
+  NOV: 11,
+  NOVEMBRO: 11,
+  NOVEMBER: 11,
+  DEZ: 12,
+  DEC: 12,
+  DEZEMBRO: 12,
+  DECEMBER: 12,
+};
+
+function parseDateStringToIso(rawStr: string, fallbackYear?: number): string | null {
+  const trimmed = rawStr.trim();
+  if (!trimmed) return null;
+
+  // YYYY-MM-DD or YYYY/MM/DD
+  const isoMatch = trimmed.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s].*)?$/);
+  if (isoMatch) {
+    const y = Number(isoMatch[1]);
+    const m = Number(isoMatch[2]);
+    const d = Number(isoMatch[3]);
+    if (y >= 2020 && y <= 2040 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  // DD/MM/YYYY or DD/MM/YY (supports optional weekday prefix/suffix)
+  const br = trimmed.match(/(?:^|[^0-9])(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})(?:$|[^0-9])/);
+  if (br) {
+    const ddNum = Number(br[1]);
+    const mmNum = Number(br[2]);
+    const yrNum = br[3].length === 2 ? Number(`20${br[3]}`) : Number(br[3]);
+    if (ddNum >= 1 && ddNum <= 31 && mmNum >= 1 && mmNum <= 12 && yrNum >= 2020 && yrNum <= 2040) {
+      return `${yrNum}-${String(mmNum).padStart(2, '0')}-${String(ddNum).padStart(2, '0')}`;
+    }
+  }
+
+  // DD/MMM/YYYY, DD-MMM-YY, DD MMM, DD de MMM (Portuguese & English month names)
+  const norm = normalizeMilitaryText(trimmed);
+  const dMon = norm.match(
+    /^(\d{1,2})(?:\s*(?:DE\s+)?|[/\-.])([A-Z]{3,10})(?:(?:[/\-.\s]+(?:DE\s+)?)(\d{2,4}))?$/
+  );
+  if (dMon) {
+    const ddNum = Number(dMon[1]);
+    const mmNum = MONTH_TOKEN_MAP[dMon[2]];
+    const yrRaw = dMon[3];
+    const yrNum = yrRaw
+      ? yrRaw.length === 2
+        ? Number(`20${yrRaw}`)
+        : Number(yrRaw)
+      : fallbackYear;
+    if (mmNum && yrNum && ddNum >= 1 && ddNum <= 31 && yrNum >= 2020 && yrNum <= 2040) {
+      return `${yrNum}-${String(mmNum).padStart(2, '0')}-${String(ddNum).padStart(2, '0')}`;
+    }
+  }
+
+  // DD/MM short date (when fallbackYear is provided)
+  if (fallbackYear) {
+    const brShort = trimmed.match(/^(\d{1,2})[/\-.](\d{1,2})$/);
+    if (brShort) {
+      const ddNum = Number(brShort[1]);
+      const mmNum = Number(brShort[2]);
+      if (ddNum >= 1 && ddNum <= 31 && mmNum >= 1 && mmNum <= 12) {
+        return `${fallbackYear}-${String(mmNum).padStart(2, '0')}-${String(ddNum).padStart(2, '0')}`;
+      }
+    }
+  }
+
+  return null;
+}
+
+/** Converts an Excel/Sheets date value (Date, serial number, DD/MM/YYYY, DD/MMM, YYYY-MM-DD) to YYYY-MM-DD */
+function serialToIsoDate(
+  val: unknown,
+  fallbackYear?: number,
+  formattedText = ''
+): string | null {
   if (val instanceof Date && !Number.isNaN(val.getTime())) {
     // Shift +4h before reading UTC date to prevent 23:59:59Z / -03:00 timezone off-by-one shifts
     const safe = new Date(val.getTime() + 4 * 3_600_000);
@@ -193,73 +303,101 @@ function serialToIsoDate(val: unknown, fallbackYear?: number): string | null {
   }
   if (typeof val === 'number' && val > 40000 && val < 70000) {
     const ms = Date.UTC(1899, 11, 30) + Math.round(val) * 86_400_000;
-    return new Date(ms).toISOString().slice(0, 10);
+    const iso = new Date(ms).toISOString().slice(0, 10);
+    const y = Number(iso.slice(0, 4));
+    if (y >= 2020 && y <= 2040) return iso;
+    return null;
   }
   if (typeof val === 'string') {
-    const trimmed = val.trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
-    const br = trimmed.match(/^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})$/);
-    if (br) {
-      const ddNum = Number(br[1]);
-      const mmNum = Number(br[2]);
-      if (ddNum >= 1 && ddNum <= 31 && mmNum >= 1 && mmNum <= 12) {
-        const dd = String(ddNum).padStart(2, '0');
-        const mm = String(mmNum).padStart(2, '0');
-        const yr = br[3].length === 2 ? `20${br[3]}` : br[3];
-        return `${yr}-${mm}-${dd}`;
-      }
-    }
-    if (fallbackYear) {
-      const brShort = trimmed.match(/^(\d{1,2})[/\-.](\d{1,2})$/);
-      if (brShort) {
-        const ddNum = Number(brShort[1]);
-        const mmNum = Number(brShort[2]);
-        if (ddNum >= 1 && ddNum <= 31 && mmNum >= 1 && mmNum <= 12) {
-          return `${fallbackYear}-${String(mmNum).padStart(2, '0')}-${String(ddNum).padStart(2, '0')}`;
-        }
-      }
-    }
+    const parsed = parseDateStringToIso(val, fallbackYear);
+    if (parsed) return parsed;
+  }
+  if (formattedText) {
+    const parsedFmt = parseDateStringToIso(formattedText, fallbackYear);
+    if (parsedFmt) return parsedFmt;
   }
   return null;
 }
 
-/** Resolves a month/year hint from merged header cells like "NOVEMBRO 2026", "NOV/26", "DEZ 2026" */
-function parseMonthYearBanner(text: string): { year: number; month: number } | null {
-  const norm = normalizeMilitaryText(text);
+/** Resolves a month/year hint from merged header cells like "NOVEMBRO 2026", "NOV/26", "DEZ 2026", or Excel Date cells formatted as month names */
+function parseMonthYearBanner(
+  val: unknown,
+  formattedText = '',
+  carryYear = 2026
+): { year: number; month: number; hasExplicitYear: boolean } | null {
+  // Handle Excel Date / Serial cells used as month headers (e.g. 2026-11-01 formatted as "novembro")
+  if (val instanceof Date || (typeof val === 'number' && val > 40000 && val < 70000)) {
+    const iso = serialToIsoDate(val);
+    if (iso) {
+      return {
+        year: Number(iso.slice(0, 4)),
+        month: Number(iso.slice(5, 7)),
+        hasExplicitYear: true,
+      };
+    }
+  }
+
+  const combined = [typeof val === 'string' ? val : '', formattedText].filter(Boolean).join(' ');
+  const norm = normalizeMilitaryText(combined);
   if (!norm) return null;
-  const yearMatch = norm.match(/\b(202[4-9]|203\d)\b/) ?? norm.match(/[/\-.\s](2[4-9])\b/);
+
+  // Reject pure full-date strings like 01/11/2026 (those are day columns, not month banners)
+  if (/^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}$/.test(norm)) return null;
+
+  const yearMatch = norm.match(/\b(202[0-9]|203\d)\b/) ?? norm.match(/[/\-.\s](2[0-9])\b/);
+  const hasExplicitYear = Boolean(yearMatch);
   const year = yearMatch
     ? yearMatch[1].length === 2
       ? Number(`20${yearMatch[1]}`)
       : Number(yearMatch[1])
-    : 2026;
+    : carryYear;
+
   const months: [RegExp, number][] = [
-    [/\bJAN(EIRO)?\b/, 1],
-    [/\bFEV(EREIRO)?\b/, 2],
-    [/\bMAR(CO)?\b/, 3],
-    [/\bABR(IL)?\b/, 4],
-    [/\bMAI(O)?\b/, 5],
-    [/\bJUN(HO)?\b/, 6],
-    [/\bJUL(HO)?\b/, 7],
-    [/\bAGO(STO)?\b/, 8],
-    [/\bSET(EMBRO)?\b/, 9],
-    [/\bOUT(UBRO)?\b/, 10],
-    [/\bNOV(EMBRO)?\b/, 11],
-    [/\bDEZ(EMBRO)?\b/, 12],
+    [/\bJAN(EIRO|UARY)?\b/, 1],
+    [/\b(FEV(EREIRO)?|FEB(RUARY)?)\b/, 2],
+    [/\bMAR(CO|CH)?\b/, 3],
+    [/\b(ABR(IL)?|APR(IL)?)\b/, 4],
+    [/\b(MAI(O)?|MAY)\b/, 5],
+    [/\bJUN(HO|E)?\b/, 6],
+    [/\bJUL(HO|Y)?\b/, 7],
+    [/\b(AGO(STO)?|AUG(UST)?)\b/, 8],
+    [/\b(SET(EMBRO)?|SEPT?(EMBER)?)\b/, 9],
+    [/\b(OUT(UBRO)?|OCT(OBER)?)\b/, 10],
+    [/\bNOV(EMBRO|EMBER)?\b/, 11],
+    [/\b(DEZ(EMBRO)?|DEC(EMBER)?)\b/, 12],
   ];
   for (const [rx, month] of months) {
-    if (rx.test(norm)) return { year, month };
+    if (rx.test(norm)) return { year, month, hasExplicitYear };
   }
+
+  // MM/YYYY (e.g. "11/2026" or "12/2026")
+  const mmYyyy = norm.match(/^(\d{1,2})[/\-.](202\d|203\d)$/);
+  if (mmYyyy) {
+    const month = Number(mmYyyy[1]);
+    if (month >= 1 && month <= 12) {
+      return { year: Number(mmYyyy[2]), month, hasExplicitYear: true };
+    }
+  }
+
   return null;
 }
 
-/** Extracts plain display text/number from an ExcelJS cell value */
+/** Extracts plain display text/number/Date from an ExcelJS cell value (never leaks raw JS objects) */
 function extractExcelCellRawValue(val: ExcelJS.CellValue): unknown {
   if (val === null || val === undefined) return '';
   if (val instanceof Date) return val;
+  if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') return val;
   if (typeof val === 'object') {
-    if ('result' in val && val.result !== undefined) {
-      return val.result;
+    if ('error' in val) return '';
+    if ('result' in val) {
+      const res = val.result;
+      if (res === null || res === undefined) return '';
+      if (typeof res === 'object' && !(res instanceof Date)) return '';
+      return res;
+    }
+    if ('formula' in val || 'sharedFormula' in val) {
+      // Uncached formula with no result — never leak as "[object Object]"
+      return '';
     }
     if ('richText' in val && Array.isArray(val.richText)) {
       return val.richText.map((r) => r.text).join('');
@@ -267,9 +405,45 @@ function extractExcelCellRawValue(val: ExcelJS.CellValue): unknown {
     if ('text' in val && typeof val.text === 'string') {
       return val.text;
     }
-    if ('error' in val) return '';
+    return '';
   }
-  return val;
+  return '';
+}
+
+function extractExcelCellFormula(val: ExcelJS.CellValue): string {
+  if (!val || typeof val !== 'object' || val instanceof Date) return '';
+  if ('formula' in val && typeof val.formula === 'string') return val.formula;
+  if ('sharedFormula' in val && typeof val.sharedFormula === 'string') {
+    return `SHARED:${val.sharedFormula}`;
+  }
+  return '';
+}
+
+function extractExcelCellFormattedText(cell: ExcelJS.Cell, rawVal: unknown): string {
+  if (typeof rawVal === 'string') return rawVal.trim();
+  if (typeof rawVal === 'number') {
+    try {
+      const txt = cell.text;
+      if (typeof txt === 'string' && txt.trim() && !txt.includes('[object')) {
+        return txt.trim();
+      }
+    } catch {
+      // ignore ExcelJS text getter edge cases
+    }
+    return String(rawVal);
+  }
+  if (rawVal instanceof Date) {
+    try {
+      const txt = cell.text;
+      if (typeof txt === 'string' && txt.trim() && !txt.includes('[object')) {
+        return txt.trim();
+      }
+    } catch {
+      // ignore
+    }
+    return '';
+  }
+  return '';
 }
 
 function extractExcelCellNote(cell: ExcelJS.Cell): string {
@@ -285,38 +459,50 @@ function extractExcelCellNote(cell: ExcelJS.Cell): string {
   return '';
 }
 
+function isDarkBlackRgb255(r: number, g: number, b: number): boolean {
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return false;
+  const maxC = Math.max(r, g, b);
+  const minC = Math.min(r, g, b);
+  return maxC <= 58 && maxC - minC <= 22;
+}
+
 /** Detects whether an ExcelJS cell has a solid/dark black background fill (= Férias) */
 function isExcelCellBlackFill(cell: ExcelJS.Cell): boolean {
   const fill = cell.fill;
   if (!fill || fill.type !== 'pattern') return false;
   if (!fill.pattern || fill.pattern === 'none') return false;
 
-  const color = fill.fgColor;
-  if (!color) return false;
-
-  const argb = typeof color.argb === 'string' ? color.argb.trim().toUpperCase() : '';
-  if (argb.length >= 6) {
-    const hex = argb.length === 8 ? argb.slice(2) : argb.slice(0, 6);
-    const r = parseInt(hex.slice(0, 2), 16);
-    const g = parseInt(hex.slice(2, 4), 16);
-    const b = parseInt(hex.slice(4, 6), 16);
-    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
-      return r <= 48 && g <= 48 && b <= 48;
+  const checkColor = (color: Partial<ExcelJS.Color> | undefined): boolean => {
+    if (!color) return false;
+    const argb = typeof color.argb === 'string' ? color.argb.trim().toUpperCase() : '';
+    if (argb.length >= 6) {
+      // Ignore fully transparent ARGB 00000000 unless pattern is solid and explicitly set
+      if (argb.length === 8 && argb.startsWith('00') && argb !== '00000000') return false;
+      const hex = argb.length === 8 ? argb.slice(2) : argb.slice(0, 6);
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      if (isDarkBlackRgb255(r, g, b)) return true;
     }
-  }
 
-  // Excel Office Theme 1 is Dark 1 (Black)
-  if (typeof color.theme === 'number') {
-    const tint = typeof (color as { tint?: number }).tint === 'number'
-      ? (color as { tint?: number }).tint!
-      : 0;
-    if (color.theme === 1 && tint <= 0.25) return true;
-  }
+    // Excel Office Theme 1 is Dark 1 (Black)
+    if (typeof color.theme === 'number') {
+      const tint =
+        typeof (color as { tint?: number }).tint === 'number'
+          ? (color as { tint?: number }).tint!
+          : 0;
+      if (color.theme === 1 && tint <= 0.35) return true;
+    }
 
-  // Legacy indexed black palette entries
-  const indexed = (color as { indexed?: number }).indexed;
-  if (indexed === 0 || indexed === 8) return true;
+    // Legacy indexed black palette entries
+    const indexed = (color as { indexed?: number }).indexed;
+    if (indexed === 0 || indexed === 8) return true;
 
+    return false;
+  };
+
+  if (checkColor(fill.fgColor)) return true;
+  if (!fill.fgColor && fill.pattern === 'solid' && checkColor(fill.bgColor)) return true;
   return false;
 }
 
@@ -337,18 +523,18 @@ function isSheetsApiCellBlackFill(cell: {
     };
   };
 }): boolean {
+  // Always inspect effectiveFormat FIRST so conditional formatting and inherited styles are captured
   const style =
-    cell.userEnteredFormat?.backgroundColorStyle ?? cell.effectiveFormat?.backgroundColorStyle;
+    cell.effectiveFormat?.backgroundColorStyle ?? cell.userEnteredFormat?.backgroundColorStyle;
   if (style?.themeColor) {
     if (style.themeColor === 'TEXT') return true;
-    // BACKGROUND (white) or accent theme colors are never black vacation fills
     return false;
   }
 
   const rgb =
     style?.rgbColor ??
-    cell.userEnteredFormat?.backgroundColor ??
-    cell.effectiveFormat?.backgroundColor;
+    cell.effectiveFormat?.backgroundColor ??
+    cell.userEnteredFormat?.backgroundColor;
   if (!rgb) return false;
 
   // In Google Sheets protobuf JSON, omitted R/G/B fields default to 0.
@@ -356,7 +542,9 @@ function isSheetsApiCellBlackFill(cell: {
   const r = rgb.red ?? 0;
   const g = rgb.green ?? 0;
   const b = rgb.blue ?? 0;
-  return r <= 0.18 && g <= 0.18 && b <= 0.18;
+  const maxC = Math.max(r, g, b);
+  const minC = Math.min(r, g, b);
+  return maxC <= 0.22 && maxC - minC <= 0.08;
 }
 
 async function fetchSpreadsheetSheets(
@@ -450,50 +638,235 @@ interface DutyDetailForSheet {
   substituteLabel: string | null;
 }
 
-function inferRankHintFromTabTitle(tabTitle: string): string {
+/**
+ * Infers the set of eligible canonical ranks from a worksheet tab title
+ * (e.g. "Adjunto" -> Subten/1º/2º/3º Sgt; "Ten" / "Of Dia" -> Cap/1º/2º Ten/Asp Of; "3º Sgt" -> 3º Sgt).
+ */
+function inferEligibleRanksFromTabTitle(tabTitle: string): string[] {
   const norm = normalizeMilitaryText(tabTitle);
-  if (norm === 'MAJ' || norm.includes('MAJOR')) return 'Maj';
-  if (norm === 'CAP' || norm.includes('CAPIT')) return 'Cap';
-  if (norm === 'TEN' || norm.includes('TENENTE') || norm.includes('OF DIA') || norm.includes('AUX')) {
-    return '1º Ten';
+  if (!norm) return [];
+
+  if (/\b(TEN\s*CEL|TC)\b/.test(norm)) return ['Ten Cel'];
+  if (/\bMAJ(OR)?\b/.test(norm)) return ['Maj'];
+  if (/\bCAP(ITAO|ITAES)?\b/.test(norm)) return ['Cap'];
+  if (/\b1\s*[º°O]?\s*TEN/.test(norm)) return ['1º Ten'];
+  if (/\b2\s*[º°O]?\s*TEN/.test(norm)) return ['2º Ten'];
+  if (/\bASP(IRANTE)?\b/.test(norm)) return ['Asp Of'];
+  if (/\b(TEN(ENTE)?S?|OF(ICIAL)?\s*(DE\s*)?DIA|OFICIAIS|AUX)\b/.test(norm)) {
+    return ['Cap', '1º Ten', '2º Ten', 'Asp Of'];
   }
-  if (norm === 'ADJ' || norm.includes('ADJUNTO')) return '2º Sgt';
-  if (norm.includes('3') && norm.includes('SGT')) return '3º Sgt';
-  if (norm.includes('2') && norm.includes('SGT')) return '2º Sgt';
-  if (norm.includes('1') && norm.includes('SGT')) return '1º Sgt';
-  if (norm === 'CB' || norm.includes('CABO')) return 'Cb';
-  return '';
+  if (/\b(SUB[\s-]*TEN(ENTE)?S?|S[\s.]*TEN|ST)\b/.test(norm)) return ['Subten'];
+  if (/\bADJ(UNTO)?S?\b/.test(norm)) {
+    return ['Subten', '1º Sgt', '2º Sgt', '3º Sgt'];
+  }
+  if (/\b1\s*[º°O]?\s*SGT/.test(norm)) return ['1º Sgt'];
+  if (/\b2\s*[º°O]?\s*SGT/.test(norm)) return ['2º Sgt'];
+  if (/\b3\s*[º°O]?\s*SGT/.test(norm)) return ['3º Sgt'];
+  if (/\b(SGT|SARGENTOS?|CMT\s*(DA\s*)?G(UARD)?A?|SGT\s*(DE\s*)?DIA)\b/.test(norm)) {
+    return ['Subten', '1º Sgt', '2º Sgt', '3º Sgt'];
+  }
+  if (/\b(CB|CABOS?)\b/.test(norm)) return ['Cb'];
+  return [];
+}
+
+function inferRankHintFromTabTitle(tabTitle: string): string {
+  const list = inferEligibleRanksFromTabTitle(tabTitle);
+  return list.length === 1 ? list[0] : '';
+}
+
+const NAME_STOP_TOKENS = new Set(['DA', 'DE', 'DO', 'DOS', 'DAS', 'E', 'JR', 'JUNIOR', 'FILHO', 'NETO']);
+
+function cleanSpreadsheetSoldierCell(raw: string): string {
+  return raw
+    // Remove leading ordinal prefixes like "01 - ", "12. ", "3) "
+    .replace(/^\s*\d{1,3}\s*[-.)]\s+/, '')
+    // Remove parenthetical remarks like "(1ª Cia)", "(CCAp)", "(Férias)", "(Adj)"
+    .replace(/\([^)]*\)/g, ' ')
+    // Remove trailing dash annotations like "- 1ª Cia", "- ADJ", "- N/C", "- Férias"
+    .replace(/\s+-\s+(?:\d+[ªaº°]?\s*CIA|CCAP|EM|ADJ\w*|MOT\w*|FERIAS|N\/?C|DISP\w*|MISSAO).*$/i, '')
+    .replace(/[*#•]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Extracts explicit rank group and clean name from a spreadsheet label, supporting
+ * bare "TEN", bare "SGT", "SUB", "ST", missing spaces like "3ºSgt", etc.
+ */
+function extractRankGroupAndCleanName(rawLabel: string): {
+  explicitRanks: string[];
+  cleanName: string;
+} {
+  const cleaned = cleanSpreadsheetSoldierCell(rawLabel);
+  if (!cleaned) return { explicitRanks: [], cleanName: '' };
+
+  const patterns: { rx: RegExp; ranks: string[] }[] = [
+    { rx: /^(?:TENENTE[\s-]*CORONEL|TEN[\s.]*CEL\.?|TC)\b\.?\s*/i, ranks: ['Ten Cel'] },
+    { rx: /^(?:CORONEL|CEL\.?)\b\.?\s*/i, ranks: ['Cel'] },
+    { rx: /^(?:MAJOR|MAJ\.?)\b\.?\s*/i, ranks: ['Maj'] },
+    { rx: /^(?:CAPIT[AÃ]O|CAP\.?)\b\.?\s*/i, ranks: ['Cap'] },
+    { rx: /^1[º°oª]?\s*(?:TENENTE|TEN\.?)\b\.?\s*/i, ranks: ['1º Ten'] },
+    { rx: /^2[º°oª]?\s*(?:TENENTE|TEN\.?)\b\.?\s*/i, ranks: ['2º Ten'] },
+    { rx: /^(?:TENENTE|TEN\.?)\b\.?\s*/i, ranks: ['1º Ten', '2º Ten', 'Asp Of'] },
+    { rx: /^(?:ASPIRANTE(?:\s+A\s+OFICIAL)?|ASP(?:\s+OF)?\.?)\b\.?\s*/i, ranks: ['Asp Of'] },
+    { rx: /^(?:SUBTENENTE|SUB[\s-]*TEN\.?|S[\s.]*TEN\.?|SUB\.?|ST)\b\.?\s*/i, ranks: ['Subten'] },
+    { rx: /^1[º°oª]?\s*(?:SARGENTO|SGT\.?)\b\.?\s*/i, ranks: ['1º Sgt'] },
+    { rx: /^2[º°oª]?\s*(?:SARGENTO|SGT\.?)\b\.?\s*/i, ranks: ['2º Sgt'] },
+    { rx: /^3[º°oª]?\s*(?:SARGENTO|SGT\.?)\b\.?\s*/i, ranks: ['3º Sgt'] },
+    { rx: /^(?:SARGENTO|SGT\.?)\b\.?\s*/i, ranks: ['1º Sgt', '2º Sgt', '3º Sgt'] },
+    { rx: /^(?:CABO|CB\.?)\b\.?\s*/i, ranks: ['Cb'] },
+    { rx: /^(?:SOLDADO\s+EP|SD\s+EP)\b\.?\s*/i, ranks: ['Sd EP'] },
+    { rx: /^(?:SOLDADO\s+EV|SD\s+EV)\b\.?\s*/i, ranks: ['Sd EV'] },
+    { rx: /^(?:SOLDADO|SD\.?)\b\.?\s*/i, ranks: ['Sd'] },
+  ];
+
+  for (const { rx, ranks } of patterns) {
+    const m = cleaned.match(rx);
+    if (m) {
+      return {
+        explicitRanks: ranks,
+        cleanName: cleaned.slice(m[0].length).replace(/^[-.:/]+\s*/, '').trim(),
+      };
+    }
+  }
+
+  return { explicitRanks: [], cleanName: cleaned };
+}
+
+function getSignificantTokens(text: string): string[] {
+  return buildNormalizedKey(text)
+    .split(' ')
+    .filter((t) => t.length >= 2 && !NAME_STOP_TOKENS.has(t));
+}
+
+function findInPoolByName(
+  cleanName: string,
+  extraFullName: string,
+  rankHint: string,
+  pool: PersonnelProfile[]
+): PersonnelProfile | undefined {
+  if (pool.length === 0 || !cleanName) return undefined;
+
+  // Pass 1: Standard exact matching on scoped pool
+  const direct = findMatchingPersonnel(
+    {
+      rank: rankHint,
+      warName: cleanName,
+      fullName: extraFullName || cleanName,
+    },
+    pool
+  );
+  if (direct) return direct;
+
+  const needleKey = buildNormalizedKey(cleanName);
+  const fullNeedleKey = extraFullName ? buildNormalizedKey(extraFullName) : '';
+
+  // Pass 2: Exact key match against warName or fullName
+  const exactWar = pool.filter(
+    (p) =>
+      buildNormalizedKey(p.warName) === needleKey ||
+      (fullNeedleKey && buildNormalizedKey(p.fullName) === fullNeedleKey)
+  );
+  if (exactWar.length === 1) return exactWar[0];
+
+  // Pass 3: Unambiguous token-subset match on warName tokens (e.g. "GHIDETTI" -> "VINICIUS GHIDETTI")
+  const tokens = getSignificantTokens(cleanName);
+  if (tokens.length > 0) {
+    const warTokenMatches = pool.filter((p) => {
+      const pWarTokens = getSignificantTokens(p.warName);
+      return tokens.every((t) => pWarTokens.includes(t));
+    });
+    if (warTokenMatches.length === 1) return warTokenMatches[0];
+
+    // Reverse: soldier's warName tokens are all inside the spreadsheet full name
+    if (tokens.length >= 2) {
+      const containedWarMatches = pool.filter((p) => {
+        const pWarTokens = getSignificantTokens(p.warName);
+        return pWarTokens.length > 0 && pWarTokens.every((t) => tokens.includes(t));
+      });
+      if (containedWarMatches.length === 1) return containedWarMatches[0];
+    }
+
+    // Pass 4: Initial + surname or token-subset match on fullName (e.g. "J. BATISTA" or "MARVILA")
+    const rawParts = buildNormalizedKey(cleanName).split(' ').filter(Boolean);
+    const fullTokenMatches = pool.filter((p) => {
+      const pFullTokens = buildNormalizedKey(p.fullName).split(' ').filter(Boolean);
+      return rawParts.every((part) => {
+        if (NAME_STOP_TOKENS.has(part)) return true;
+        if (part.length === 1) {
+          return pFullTokens.some((ft) => ft.startsWith(part));
+        }
+        return pFullTokens.includes(part);
+      });
+    });
+    if (fullTokenMatches.length === 1) return fullTokenMatches[0];
+  }
+
+  return undefined;
 }
 
 function matchSoldierLabelToPersonnel(
   rawLabel: string,
   personnel: PersonnelProfile[],
-  tabTitle = ''
+  tabTitle = '',
+  secondaryFullName = ''
 ): { person: PersonnelProfile | null; rankWarKey: string; warKey: string } {
-  const trimmed = rawLabel.trim();
-  const parsed = parseMilitaryInput(trimmed);
-  let matched = parsed ? findMatchingPersonnel(parsed, personnel) : undefined;
+  const { explicitRanks, cleanName } = extractRankGroupAndCleanName(rawLabel);
+  const cleanSecondary = secondaryFullName
+    ? extractRankGroupAndCleanName(secondaryFullName).cleanName
+    : '';
+  const tabRanks = inferEligibleRanksFromTabTitle(tabTitle);
 
-  if (!matched && tabTitle) {
-    const rankHint = inferRankHintFromTabTitle(tabTitle);
-    if (rankHint && parsed && !parsed.rank) {
-      matched = findMatchingPersonnel({ ...parsed, rank: rankHint }, personnel);
+  const activePool = personnel.filter((p) => p.active);
+  const effectiveRanks = explicitRanks.length > 0 ? explicitRanks : tabRanks;
+  const singleRankHint = effectiveRanks.length === 1 ? effectiveRanks[0] : '';
+
+  const filterByRanks = (pool: PersonnelProfile[], ranks: string[]) =>
+    ranks.length === 0
+      ? pool
+      : pool.filter((p) => ranks.includes(normalizeRankLabel(p.rank)));
+
+  let matched: PersonnelProfile | undefined;
+
+  // 1. Always search inside the rank-scoped pool FIRST so homonyms like "2º Ten WALLACE" vs
+  // "2º Sgt WALLACE" are resolved to the correct rank for the current row/tab!
+  if (effectiveRanks.length > 0) {
+    const scopedPool = filterByRanks(activePool, effectiveRanks);
+    matched = findInPoolByName(cleanName, cleanSecondary, singleRankHint, scopedPool);
+    if (!matched && cleanSecondary && cleanSecondary !== cleanName) {
+      matched = findInPoolByName(cleanSecondary, cleanName, singleRankHint, scopedPool);
     }
   }
 
-  // Fallback: warName exact normalized match when tab rank matches or unique match
-  if (!matched && parsed) {
-    const needle = normalizeMilitaryText(parsed.warName);
-    const sameWar = personnel.filter(
-      (p) => normalizeMilitaryText(p.warName) === needle && p.active
-    );
-    if (sameWar.length === 1) {
-      matched = sameWar[0];
+  // 2. If explicit rank didn't match (e.g. recent promotion), try the tab's rank group
+  if (!matched && explicitRanks.length > 0 && tabRanks.length > 0) {
+    const tabPool = filterByRanks(activePool, tabRanks);
+    matched = findInPoolByName(cleanName, cleanSecondary, '', tabPool);
+  }
+
+  // 3. Fallback across all active personnel (e.g. soldier on Adjunto tab or promoted rank)
+  if (!matched) {
+    matched = findInPoolByName(cleanName, cleanSecondary, singleRankHint, activePool);
+    if (!matched && cleanSecondary && cleanSecondary !== cleanName) {
+      matched = findInPoolByName(cleanSecondary, cleanName, singleRankHint, activePool);
     }
   }
 
-  const rankNorm = normalizeRankLabel(matched?.rank || parsed?.rank || inferRankHintFromTabTitle(tabTitle));
-  const warKey = buildNormalizedKey(matched?.warName || parsed?.warName || trimmed);
+  // 4. Last fallback: include inactive personnel if still unmatched on exact warName/fullName
+  if (!matched) {
+    const inactivePool = personnel.filter((p) => !p.active);
+    if (inactivePool.length > 0) {
+      const scopedInactive =
+        effectiveRanks.length > 0 ? filterByRanks(inactivePool, effectiveRanks) : inactivePool;
+      matched = findInPoolByName(cleanName, cleanSecondary, singleRankHint, scopedInactive);
+    }
+  }
+
+  const parsed = parseMilitaryInput(rawLabel.trim());
+  const rankNorm = normalizeRankLabel(
+    matched?.rank || singleRankHint || parsed?.rank || inferRankHintFromTabTitle(tabTitle)
+  );
+  const warKey = buildNormalizedKey(matched?.warName || cleanName || rawLabel.trim());
   const rankWarKey = `${normalizeMilitaryText(rankNorm)}|${warKey}`;
 
   return {
@@ -507,7 +880,18 @@ function isFolgaCandidateTab(title: string): boolean {
   const norm = normalizeMilitaryText(title);
   if (!norm) return false;
   if (norm === normalizeMilitaryText(BACKUP_MIRROR_SHEET_TITLE)) return false;
-  if (norm.includes('RESUMO') || norm.includes('CONFIG') || norm.includes('LEGENDA')) return false;
+  if (
+    norm === 'CONFIG' ||
+    norm === 'CONFIGURACAO' ||
+    norm === 'CONFIGURACOES' ||
+    norm === 'LEGENDA' ||
+    norm === 'LEGENDAS' ||
+    norm === 'INSTRUCOES' ||
+    norm === 'PARAMETROS' ||
+    norm === 'MENU'
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -642,18 +1026,482 @@ function buildMirrorRows(
 function isPureRankCell(value: string): boolean {
   const clean = normalizeMilitaryText(value);
   if (!clean) return false;
-  return /^(CEL|TEN CEL|TC|MAJ|CAP|1[º°O]?\s*TEN|2[º°O]?\s*TEN|ASP(?:\s*OF)?|ST|SUBTEN|SUB[\s-]*TEN|1[º°O]?\s*SGT|2[º°O]?\s*SGT|3[º°O]?\s*SGT|SGT|CB|SD(?:\s*EP|\s*EV)?)\.?$/.test(
+  return /^(CEL|TEN\s*CEL|TC|MAJ|CAP|1\s*[º°Oª]?\s*TEN|2\s*[º°Oª]?\s*TEN|TEN|ASP(?:\s*OF)?|ST|SUB|SUBTEN|SUB[\s-]*TEN|S[\s.]*TEN|1\s*[º°Oª]?\s*SGT|2\s*[º°Oª]?\s*SGT|3\s*[º°Oª]?\s*SGT|SGT|CB|SD(?:\s*EP|\s*EV)?)\.?$/.test(
     clean
   );
 }
 
+interface ParsedCell {
+  value: unknown;
+  formattedText: string;
+  formula: string;
+  note: string;
+  isBlack: boolean;
+}
+
+interface DetectedSectionLayout {
+  headerStartRowIndex: number;
+  dateRowIndex: number;
+  dateToColIndex: Map<string, number>;
+  dateCols: { date: string; colIndex: number }[];
+  rankColIndex: number | null;
+  nameColIndex: number;
+  secondaryNameColIndex: number | null;
+  dataStartRowIndex: number;
+  dataEndRowIndex: number;
+}
+
+function inferSheetFallbackYear(rows: ParsedCell[][], tabTitle: string): number {
+  const tabYear = tabTitle.match(/\b(202[4-9]|203\d)\b/);
+  if (tabYear) return Number(tabYear[1]);
+
+  const yearCounts = new Map<number, number>();
+  const scanRows = Math.min(rows.length, 12);
+  for (let r = 0; r < scanRows; r += 1) {
+    const row = rows[r] ?? [];
+    for (let c = 0; c < Math.min(row.length, 400); c += 1) {
+      const iso = serialToIsoDate(row[c]?.value, undefined, row[c]?.formattedText);
+      if (iso) {
+        const y = Number(iso.slice(0, 4));
+        yearCounts.set(y, (yearCounts.get(y) ?? 0) + 1);
+      } else {
+        const text = normalizeMilitaryText(
+          `${typeof row[c]?.value === 'string' ? row[c].value : ''} ${row[c]?.formattedText ?? ''}`
+        );
+        const ym = text.match(/\b(202[4-9]|203\d)\b/);
+        if (ym) {
+          const y = Number(ym[1]);
+          yearCounts.set(y, (yearCounts.get(y) ?? 0) + 1);
+        }
+      }
+    }
+  }
+  if (yearCounts.has(2026)) return 2026;
+  let bestYear = 2026;
+  let bestCount = 0;
+  for (const [y, cnt] of yearCounts.entries()) {
+    if (cnt > bestCount) {
+      bestYear = y;
+      bestCount = cnt;
+    }
+  }
+  return bestYear;
+}
+
+function extractDateColsFromRow(
+  row: ParsedCell[],
+  fallbackYear?: number
+): { date: string; colIndex: number }[] {
+  const cols: { date: string; colIndex: number }[] = [];
+  let prevIso: string | null = null;
+  let prevCol = -2;
+
+  for (let c = 0; c < row.length; c += 1) {
+    const cell = row[c];
+    if (!cell) continue;
+    let iso = serialToIsoDate(cell.value, fallbackYear, cell.formattedText);
+
+    // Propagate sequential formula dates like =C2+1 when ExcelJS has no cached result
+    if (
+      !iso &&
+      prevIso &&
+      c === prevCol + 1 &&
+      cell.formula &&
+      (cell.formula.startsWith('SHARED:') || /\+\s*1\b/.test(cell.formula))
+    ) {
+      iso = addDaysIso(prevIso, 1);
+    }
+
+    if (iso) {
+      cols.push({ date: iso, colIndex: c });
+      prevIso = iso;
+      prevCol = c;
+    }
+  }
+  return cols;
+}
+
+function extractDayNumberRowWithBanners(
+  rows: ParsedCell[][],
+  dayRowIdx: number,
+  tabTitle: string,
+  defaultYear: number
+): { date: string; colIndex: number }[] {
+  const dRow = rows[dayRowIdx] ?? [];
+  const tabMonthBanner = parseMonthYearBanner(tabTitle, '', defaultYear);
+
+  // Try each potential banner row above dayRowIdx (1 to 4 rows above)
+  let bestCols: { date: string; colIndex: number }[] = [];
+
+  const evaluateBanner = (colMonth: Map<number, { year: number; month: number }>) => {
+    const found: { date: string; colIndex: number }[] = [];
+    let lastYm: { year: number; month: number } | null = null;
+    let lastDayNum = 0;
+    let lastCol = -2;
+
+    for (let c = 0; c < dRow.length; c += 1) {
+      const raw = dRow[c]?.value;
+      const fmt = dRow[c]?.formattedText ?? '';
+      const num =
+        typeof raw === 'number' && Number.isInteger(raw)
+          ? raw
+          : typeof raw === 'string' && /^\d{1,2}$/.test(raw.trim())
+          ? Number(raw.trim())
+          : /^\d{1,2}$/.test(fmt.trim())
+          ? Number(fmt.trim())
+          : NaN;
+
+      if (!Number.isInteger(num) || num < 1 || num > 31) continue;
+
+      let ym: { year: number; month: number } | null = colMonth.get(c) ?? lastYm;
+      if (!ym) continue;
+
+      // Auto-advance month if day counter rolls from 28..31 back to 1 without a repeated banner
+      if (
+        lastYm &&
+        c === lastCol + 1 &&
+        num === 1 &&
+        lastDayNum >= 28 &&
+        ym.year === lastYm.year &&
+        ym.month === lastYm.month
+      ) {
+        const nextMonth: number = lastYm.month === 12 ? 1 : lastYm.month + 1;
+        const nextYear: number = lastYm.month === 12 ? lastYm.year + 1 : lastYm.year;
+        ym = { year: nextYear, month: nextMonth };
+      }
+
+      const iso = `${ym.year}-${String(ym.month).padStart(2, '0')}-${String(num).padStart(2, '0')}`;
+      // Validate real calendar date (avoid Feb 30 / Nov 31)
+      const checkDt = new Date(Date.UTC(ym.year, ym.month - 1, num));
+      if (
+        checkDt.getUTCFullYear() === ym.year &&
+        checkDt.getUTCMonth() === ym.month - 1 &&
+        checkDt.getUTCDate() === num
+      ) {
+        found.push({ date: iso, colIndex: c });
+        lastYm = ym;
+        lastDayNum = num;
+        lastCol = c;
+      }
+    }
+
+    // Require sequential-looking day headers (at least 7 days and mostly ascending/consecutive)
+    if (found.length < 7) return;
+    let consecutiveSteps = 0;
+    for (let i = 1; i < found.length; i += 1) {
+      if (found[i].date === addDaysIso(found[i - 1].date, 1)) {
+        consecutiveSteps += 1;
+      }
+    }
+    if (consecutiveSteps < Math.max(4, Math.floor(found.length * 0.45))) return;
+
+    const scoreNew =
+      found.filter((x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END).length * 10 +
+      found.length;
+    const scoreBest =
+      bestCols.filter((x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END).length *
+        10 +
+      bestCols.length;
+    if (scoreNew > scoreBest) {
+      bestCols = found;
+    }
+  };
+
+  for (let delta = 1; delta <= 4; delta += 1) {
+    const bIdx = dayRowIdx - delta;
+    if (bIdx < 0) break;
+    const bRow = rows[bIdx] ?? [];
+    let currentYm: { year: number; month: number } | null = null;
+    let carryYear = defaultYear;
+    const colMonth = new Map<number, { year: number; month: number }>();
+
+    for (let c = 0; c < bRow.length; c += 1) {
+      const parsed = parseMonthYearBanner(bRow[c]?.value, bRow[c]?.formattedText, carryYear);
+      if (parsed) {
+        let resolvedYear = parsed.year;
+        if (!parsed.hasExplicitYear && currentYm && parsed.month < currentYm.month) {
+          resolvedYear = currentYm.year + 1;
+        }
+        carryYear = resolvedYear;
+        currentYm = { year: resolvedYear, month: parsed.month };
+      }
+      if (currentYm) {
+        colMonth.set(c, currentYm);
+      }
+    }
+    if (colMonth.size > 0) {
+      evaluateBanner(colMonth);
+    }
+  }
+
+  // Fallback: month/year directly in the tab name (e.g. tab "NOVEMBRO 2026" or "ADJ DEZ")
+  if (bestCols.length === 0 && tabMonthBanner) {
+    const colMonth = new Map<number, { year: number; month: number }>();
+    for (let c = 0; c < dRow.length; c += 1) {
+      colMonth.set(c, { year: tabMonthBanner.year, month: tabMonthBanner.month });
+    }
+    evaluateBanner(colMonth);
+  }
+
+  return bestCols;
+}
+
+const NON_NAME_HEADER_RX =
+  /\b(CIA|SU|SUBUNIDADE|OM|OBS|OBSERVACAO|STATUS|SITUACAO|CONCORRE|ESCALA|FUNCAO|FOLGA|PRETA|VERMELHA|TOTAL|QTD|ORD|NR|ANTIGUIDADE|ANT|IDT|FONE|TEL|TELEFONE|CONTATO|FERIAS|SERVICO|SV)\b/;
+const RANK_HEADER_RX = /\b(P\/?G|P\s*GRAD|POSTO|GRAD|GRADUACAO|POSTO\/GRAD)\b/;
+const WAR_NAME_HEADER_RX = /\b(GUERRA|NOME\s*DE\s*GUERRA|N\s*GUERRA)\b/;
+const NAME_HEADER_RX = /\b(NOME|MILITAR|EFETIVO|GRADUADO|OFICIAL|SARGENTO|CABO|ADJUNTO)\b/;
+
+function detectSectionNameAndRankCols(
+  rows: ParsedCell[][],
+  dateRowIndex: number,
+  dataEndRowIndex: number,
+  minDateCol: number,
+  tabTitle: string,
+  personnel: PersonnelProfile[]
+): {
+  rankColIndex: number | null;
+  nameColIndex: number;
+  secondaryNameColIndex: number | null;
+} {
+  const maxColScan = Math.min(Math.max(minDateCol, 1), 15);
+  if (maxColScan <= 1) {
+    return { rankColIndex: null, nameColIndex: 0, secondaryNameColIndex: null };
+  }
+
+  const sampleStart = Math.min(dateRowIndex + 1, dataEndRowIndex);
+  const sampleEnd = Math.min(dataEndRowIndex + 1, sampleStart + 80);
+
+  let bestRankCol: number | null = null;
+  let bestRankScore = 0;
+
+  const colCandidates: {
+    col: number;
+    score: number;
+    matchedCount: number;
+    isWarHeader: boolean;
+    isFullHeader: boolean;
+  }[] = [];
+
+  for (let c = 0; c < maxColScan; c += 1) {
+    // Combine header text from dateRowIndex - 3 .. dateRowIndex + 1
+    let headerCombined = '';
+    for (let hr = Math.max(0, dateRowIndex - 3); hr <= Math.min(rows.length - 1, dateRowIndex + 1); hr += 1) {
+      const txt = String(rows[hr]?.[c]?.value ?? rows[hr]?.[c]?.formattedText ?? '').trim();
+      if (txt && !serialToIsoDate(rows[hr]?.[c]?.value, undefined, rows[hr]?.[c]?.formattedText)) {
+        headerCombined += ` ${txt}`;
+      }
+    }
+    const headerNorm = normalizeMilitaryText(headerCombined);
+
+    let rankRows = 0;
+    let textRows = 0;
+    let matchedCount = 0;
+    const distinctTexts = new Set<string>();
+
+    for (let r = sampleStart; r < sampleEnd; r += 1) {
+      const raw = String(rows[r]?.[c]?.value ?? rows[r]?.[c]?.formattedText ?? '').trim();
+      if (!raw || /^\d+([.,]\d+)?$/.test(raw)) continue;
+      if (isPureRankCell(raw)) {
+        rankRows += 1;
+        continue;
+      }
+      if (raw.length >= 2 && /[A-Za-zÀ-ÿ]/.test(raw)) {
+        textRows += 1;
+        distinctTexts.add(normalizeMilitaryText(raw));
+        if (personnel.length > 0) {
+          const ident = matchSoldierLabelToPersonnel(raw, personnel, tabTitle);
+          if (ident.person) matchedCount += 1;
+        }
+      }
+    }
+
+    let rankScore = rankRows * 4;
+    if (RANK_HEADER_RX.test(headerNorm)) rankScore += 25;
+    if (rankRows >= 2 && rankRows >= textRows && rankScore > bestRankScore) {
+      bestRankScore = rankScore;
+      bestRankCol = c;
+    }
+
+    const isWarHeader = WAR_NAME_HEADER_RX.test(headerNorm);
+    const isFullHeader =
+      !isWarHeader && (headerNorm.includes('NOME COMPLETO') || NAME_HEADER_RX.test(headerNorm));
+    const uniquenessRatio = textRows > 0 ? distinctTexts.size / textRows : 0;
+
+    let nameScore = matchedCount * 15 + distinctTexts.size * 2;
+    if (isWarHeader) nameScore += 35;
+    else if (isFullHeader) nameScore += 22;
+    if (NON_NAME_HEADER_RX.test(headerNorm) && !isWarHeader && !isFullHeader) {
+      nameScore -= 45;
+    }
+    if (RANK_HEADER_RX.test(headerNorm) && rankRows >= textRows) {
+      nameScore -= 40;
+    }
+    // Heavily penalize repetitive low-cardinality columns like "CIA" (1ª Cia / CCAp) or "SIM/NÃO"
+    if (textRows >= 4 && uniquenessRatio < 0.35 && matchedCount === 0) {
+      nameScore -= 40;
+    }
+
+    colCandidates.push({
+      col: c,
+      score: nameScore,
+      matchedCount,
+      isWarHeader,
+      isFullHeader,
+    });
+  }
+
+  colCandidates.sort((a, b) => b.score - a.score || b.matchedCount - a.matchedCount);
+
+  const primary = colCandidates.find((cand) => cand.col !== bestRankCol) ?? colCandidates[0];
+  const nameColIndex = primary ? primary.col : 0;
+  if (bestRankCol === nameColIndex) {
+    bestRankCol = null;
+  }
+
+  // Optional secondary name column (e.g. sheet has both NOME COMPLETO and NOME DE GUERRA)
+  const secondary = colCandidates.find(
+    (cand) =>
+      cand.col !== nameColIndex &&
+      cand.col !== bestRankCol &&
+      (cand.matchedCount >= 2 || cand.isWarHeader || cand.isFullHeader) &&
+      cand.score > 10
+  );
+
+  return {
+    rankColIndex: bestRankCol,
+    nameColIndex,
+    secondaryNameColIndex: secondary ? secondary.col : null,
+  };
+}
+
 /**
- * Dynamically detects the date header row & date->colIndex map (0-based), optional rank column,
- * and soldier name column for any worksheet grid (works with both ExcelJS and Google Sheets API grids).
+ * Detects ALL date-table sections inside a worksheet (supports single horizontal year-wide tables
+ * as well as vertically stacked monthly/rank sections inside the same tab).
+ */
+function detectGridSections(
+  rows: ParsedCell[][],
+  tabTitle = '',
+  personnel: PersonnelProfile[] = []
+): DetectedSectionLayout[] {
+  if (rows.length < 2) return [];
+  const defaultYear = inferSheetFallbackYear(rows, tabTitle);
+
+  const rowDateCandidates: {
+    rowIndex: number;
+    dateCols: { date: string; colIndex: number }[];
+    novDecCount: number;
+  }[] = [];
+
+  for (let r = 0; r < rows.length; r += 1) {
+    const row = rows[r] ?? [];
+    if (row.length < 3) continue;
+
+    // 1. Full dates (Date, Excel serial, DD/MM/YYYY, YYYY-MM-DD, DD/MMM/YYYY)
+    let bestCols = extractDateColsFromRow(row, undefined);
+
+    // 2. Short dates (DD/MM, DD/MMM) with inferred fallback year
+    const shortCols = extractDateColsFromRow(row, defaultYear);
+    const fullNovDec = bestCols.filter(
+      (x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END
+    ).length;
+    const shortNovDec = shortCols.filter(
+      (x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END
+    ).length;
+    if (shortNovDec > fullNovDec || (shortNovDec === fullNovDec && shortCols.length > bestCols.length)) {
+      bestCols = shortCols;
+    }
+
+    // 3. Month-banner row above + day numbers 1..31 on row r
+    const bannerCols = extractDayNumberRowWithBanners(rows, r, tabTitle, defaultYear);
+    const curNovDec = bestCols.filter(
+      (x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END
+    ).length;
+    const banNovDec = bannerCols.filter(
+      (x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END
+    ).length;
+    if (banNovDec > curNovDec || (banNovDec === curNovDec && bannerCols.length > bestCols.length)) {
+      bestCols = bannerCols;
+    }
+
+    if (bestCols.length >= 5) {
+      const novDecCount = bestCols.filter(
+        (x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END
+      ).length;
+      rowDateCandidates.push({
+        rowIndex: r,
+        dateCols: bestCols,
+        novDecCount,
+      });
+    }
+  }
+
+  if (rowDateCandidates.length === 0) return [];
+
+  // Deduplicate adjacent header rows (within 3 rows of each other), keeping the richest row
+  const chosenHeaders: typeof rowDateCandidates = [];
+  for (const cand of rowDateCandidates) {
+    const prev = chosenHeaders[chosenHeaders.length - 1];
+    if (prev && cand.rowIndex - prev.rowIndex <= 3) {
+      if (
+        cand.novDecCount > prev.novDecCount ||
+        (cand.novDecCount === prev.novDecCount && cand.dateCols.length > prev.dateCols.length)
+      ) {
+        chosenHeaders[chosenHeaders.length - 1] = cand;
+      }
+    } else {
+      chosenHeaders.push(cand);
+    }
+  }
+
+  const sections: DetectedSectionLayout[] = [];
+  for (let i = 0; i < chosenHeaders.length; i += 1) {
+    const hdr = chosenHeaders[i];
+    const nextHdr = chosenHeaders[i + 1];
+    const dataStartRowIndex = Math.max(hdr.rowIndex + 1, 1);
+    const dataEndRowIndex = nextHdr
+      ? Math.max(dataStartRowIndex, nextHdr.rowIndex - 2)
+      : rows.length - 1;
+
+    const dateToColIndex = new Map<string, number>();
+    for (const dc of hdr.dateCols) {
+      if (!dateToColIndex.has(dc.date)) {
+        dateToColIndex.set(dc.date, dc.colIndex);
+      }
+    }
+    const minDateCol = Math.min(...hdr.dateCols.map((d) => d.colIndex));
+    const { rankColIndex, nameColIndex, secondaryNameColIndex } = detectSectionNameAndRankCols(
+      rows,
+      hdr.rowIndex,
+      dataEndRowIndex,
+      minDateCol,
+      tabTitle,
+      personnel
+    );
+
+    sections.push({
+      headerStartRowIndex: Math.max(0, hdr.rowIndex - 2),
+      dateRowIndex: hdr.rowIndex,
+      dateToColIndex,
+      dateCols: hdr.dateCols,
+      rankColIndex,
+      nameColIndex,
+      secondaryNameColIndex,
+      dataStartRowIndex,
+      dataEndRowIndex,
+    });
+  }
+
+  return sections;
+}
+
+/**
+ * Legacy single-layout wrapper used by outbound write sync (picks the primary section with most dates).
  */
 function detectGridLayout(
   gridRows: unknown[][],
-  maxHeaderScanRows = 15
+  tabTitle = '',
+  personnel: PersonnelProfile[] = []
 ): {
   dateRowIndex: number;
   dateToColIndex: Map<string, number>;
@@ -661,126 +1509,34 @@ function detectGridLayout(
   nameColIndex: number;
   dataStartRowIndex: number;
 } {
-  let bestDateRow = -1;
-  let bestDateMap = new Map<string, number>();
-
-  const scanLimit = Math.min(gridRows.length, maxHeaderScanRows);
-  for (let r = 0; r < scanLimit; r += 1) {
-    const row = gridRows[r] ?? [];
-    const found = new Map<string, number>();
-    for (let c = 0; c < row.length; c += 1) {
-      const iso = serialToIsoDate(row[c]);
-      if (iso) {
-        found.set(iso, c);
-      }
-    }
-    if (found.size > bestDateMap.size) {
-      bestDateMap = found;
-      bestDateRow = r;
-    }
+  const parsedRows: ParsedCell[][] = gridRows.map((row) =>
+    (row ?? []).map((v) => ({
+      value: v,
+      formattedText: typeof v === 'string' ? v : '',
+      formula: '',
+      note: '',
+      isBlack: false,
+    }))
+  );
+  const sections = detectGridSections(parsedRows, tabTitle, personnel);
+  if (sections.length === 0) {
+    return {
+      dateRowIndex: -1,
+      dateToColIndex: new Map(),
+      rankColIndex: null,
+      nameColIndex: 0,
+      dataStartRowIndex: 1,
+    };
   }
-
-  // Fallback 1: DD/MM short dates (assuming 2026)
-  if (bestDateMap.size < 5) {
-    for (let r = 0; r < scanLimit; r += 1) {
-      const row = gridRows[r] ?? [];
-      const found = new Map<string, number>();
-      for (let c = 0; c < row.length; c += 1) {
-        const iso = serialToIsoDate(row[c], 2026);
-        if (iso) {
-          found.set(iso, c);
-        }
-      }
-      if (found.size > bestDateMap.size) {
-        bestDateMap = found;
-        bestDateRow = r;
-      }
-    }
-  }
-
-  // Fallback 2: day numbers 1..31 under a Month/Year banner row (e.g. NOVEMBRO / DEZEMBRO)
-  if (bestDateMap.size < 5) {
-    for (let bannerRow = 0; bannerRow < Math.min(gridRows.length - 1, 10); bannerRow += 1) {
-      const bRow = gridRows[bannerRow] ?? [];
-      let currentMonthYear: { year: number; month: number } | null = null;
-      const colMonth = new Map<number, { year: number; month: number }>();
-      for (let c = 0; c < bRow.length; c += 1) {
-        const parsed = parseMonthYearBanner(String(bRow[c] ?? ''));
-        if (parsed) currentMonthYear = parsed;
-        if (currentMonthYear) colMonth.set(c, currentMonthYear);
-      }
-      if (colMonth.size === 0) continue;
-
-      for (let dayRow = bannerRow + 1; dayRow < Math.min(gridRows.length, bannerRow + 4); dayRow += 1) {
-        const dRow = gridRows[dayRow] ?? [];
-        const found = new Map<string, number>();
-        for (let c = 0; c < dRow.length; c += 1) {
-          const ym = colMonth.get(c);
-          if (!ym) continue;
-          const raw = dRow[c];
-          const num =
-            typeof raw === 'number'
-              ? raw
-              : typeof raw === 'string' && /^\d{1,2}$/.test(raw.trim())
-              ? Number(raw.trim())
-              : NaN;
-          if (Number.isInteger(num) && num >= 1 && num <= 31) {
-            const iso = `${ym.year}-${String(ym.month).padStart(2, '0')}-${String(num).padStart(2, '0')}`;
-            found.set(iso, c);
-          }
-        }
-        if (found.size > bestDateMap.size) {
-          bestDateMap = found;
-          bestDateRow = dayRow;
-        }
-      }
-    }
-  }
-
-  // Determine optional rank column + soldier name column before earliest date column
-  const minDateCol =
-    bestDateMap.size > 0 ? Math.min(...Array.from(bestDateMap.values())) : 1;
-  let rankColIndex: number | null = null;
-  let nameColIndex = 0;
-
-  if (minDateCol > 1) {
-    let bestNameScore = -1;
-    let bestRankScore = 0;
-    const sampleStart = Math.max(bestDateRow + 1, 1);
-    const sampleEnd = Math.min(gridRows.length, sampleStart + 45);
-
-    for (let c = 0; c < Math.min(minDateCol, 5); c += 1) {
-      let nameRows = 0;
-      let rankRows = 0;
-      for (let r = sampleStart; r < sampleEnd; r += 1) {
-        const v = String(gridRows[r]?.[c] ?? '').trim();
-        if (!v || /^\d+$/.test(v)) continue;
-        if (isPureRankCell(v)) {
-          rankRows += 1;
-        } else if (v.length >= 3 && /[A-Za-zÀ-ÿ]/.test(v)) {
-          nameRows += 1;
-        }
-      }
-      if (rankRows >= 3 && rankRows > nameRows && rankRows > bestRankScore) {
-        bestRankScore = rankRows;
-        rankColIndex = c;
-      }
-      if (nameRows > bestNameScore) {
-        bestNameScore = nameRows;
-        nameColIndex = c;
-      }
-    }
-    if (rankColIndex === nameColIndex) {
-      rankColIndex = null;
-    }
-  }
-
+  const best = sections.reduce((acc, s) =>
+    s.dateToColIndex.size > acc.dateToColIndex.size ? s : acc
+  );
   return {
-    dateRowIndex: bestDateRow,
-    dateToColIndex: bestDateMap,
-    rankColIndex,
-    nameColIndex,
-    dataStartRowIndex: Math.max(bestDateRow + 1, 1),
+    dateRowIndex: best.dateRowIndex,
+    dateToColIndex: best.dateToColIndex,
+    rankColIndex: best.rankColIndex,
+    nameColIndex: best.nameColIndex,
+    dataStartRowIndex: best.dataStartRowIndex,
   };
 }
 
@@ -919,8 +1675,8 @@ export async function syncScheduleChangesToGoogleSheets(
     for (const ws of workbook.worksheets) {
       if (!isFolgaCandidateTab(ws.name)) continue;
 
-      const maxRow = Math.min(ws.rowCount || 0, 500);
-      const maxCol = Math.min(ws.columnCount || 0, 1200);
+      const maxRow = Math.min(Math.max(ws.actualRowCount || 0, ws.rowCount || 0), 1000);
+      const maxCol = Math.min(Math.max(ws.actualColumnCount || 0, ws.columnCount || 0), 4000);
       if (maxRow < 3 || maxCol < 3) continue;
 
       const gridRows: unknown[][] = [];
@@ -933,7 +1689,7 @@ export async function syncScheduleChangesToGoogleSheets(
         gridRows.push(arr);
       }
 
-      const layout = detectGridLayout(gridRows);
+      const layout = detectGridLayout(gridRows, ws.name, personnel);
       if (layout.dateToColIndex.size === 0) continue;
 
       // Map soldier rows
@@ -1137,7 +1893,7 @@ export async function syncScheduleChangesToGoogleSheets(
     for (let t = 0; t < folgaTabs.length; t++) {
       const tab = folgaTabs[t];
       const gridRows = valueRanges[t]?.values ?? [];
-      const layout = detectGridLayout(gridRows);
+      const layout = detectGridLayout(gridRows, tab.title, personnel);
       if (layout.dateToColIndex.size === 0) continue;
 
       const rowEntries: {
@@ -1447,10 +2203,17 @@ export interface SpreadsheetTabImportSummary {
   folgasCount: number;
 }
 
+export interface SpreadsheetSkippedTabInfo {
+  tabTitle: string;
+  reason: string;
+}
+
 export interface SpreadsheetNovDecImportPreview {
   fileName: string;
   fileFormat: 'xlsx' | 'google_sheet';
+  totalTabsScanned: number;
   tabs: SpreadsheetTabImportSummary[];
+  skippedTabs: SpreadsheetSkippedTabInfo[];
   duties: ImportedDutyAssignment[];
   vacations: ImportedVacationEntry[];
   folgaBaselines: ImportedFolgaBaseline[];
@@ -1460,17 +2223,40 @@ export interface SpreadsheetNovDecImportPreview {
 function isDutyMarkerText(rawText: string): boolean {
   const clean = normalizeMilitaryText(rawText);
   if (!clean) return false;
+  if (clean.includes('OBJECT OBJECT')) return false;
   if (/^\d+([.,]\d+)?$/.test(clean)) return false; // pure folga number
-  if (clean === '-' || clean === '—' || clean === 'N/A' || clean === 'NA' || clean === 'S/R') {
+  if (
+    clean === '-' ||
+    clean === '—' ||
+    clean === '/' ||
+    clean === '.' ||
+    clean === 'N/A' ||
+    clean === 'NA' ||
+    clean === 'N/D' ||
+    clean === 'ND' ||
+    clean === 'S/R' ||
+    clean === 'SR' ||
+    clean === 'SIM' ||
+    clean === 'NAO' ||
+    clean === 'FOLGA'
+  ) {
     return false;
   }
-  if (/^(FER|FERIAS|DISP|DISPENSA|BAIXA|LICENCA|LUTO|NUPCIAS|N\/C|NC|AFAST|LTS|LTSP)/.test(clean)) {
+  // Exclude common non-duty absence / status markers (Férias, Dispensa, Missão, Curso, Baixa, etc.)
+  if (
+    /^(F|M|D|B|A|L|FER|FERIAS|DISP|DISPENSA|BAIXA|LIC|LICENCA|LUTO|NUP|NUPCIAS|N\/?C|NAO\s+CONCORRE|AFAST|LTS|LTSP|LM|LP|LE|MIS|MISSAO|CURSO|ESTAGIO|ATEST|ATESTADO|TRANS|TRANSITO|INST|INSTALACAO)\b/.test(
+      clean
+    )
+  ) {
     return false;
   }
-  // X, SV, S, P, V, *, or short duty markers
+  // X, SV, S/V, S.V., S, P, V, *, or 2+ letter duty markers (ADJ, OD, CG, MOT, etc.)
   return (
     clean === 'X' ||
     clean === 'SV' ||
+    clean === 'S/V' ||
+    clean === 'S.V' ||
+    clean === 'S.V.' ||
     clean === 'S' ||
     clean === 'P' ||
     clean === 'V' ||
@@ -1481,16 +2267,47 @@ function isDutyMarkerText(rawText: string): boolean {
 
 function isVacationText(rawText: string): boolean {
   const clean = normalizeMilitaryText(rawText);
-  return clean === 'FER' || clean.includes('FERIAS');
+  return clean === 'FER' || clean === 'F' || clean.includes('FERIAS');
+}
+
+function parseCellFolgaNumber(cell: ParsedCell): number {
+  if (typeof cell.value === 'number' && Number.isFinite(cell.value)) {
+    return Math.round(cell.value);
+  }
+  const s = String(cell.value ?? '').trim() || cell.formattedText.trim();
+  if (/^\d{1,3}$/.test(s)) return Number(s);
+  return NaN;
+}
+
+function isHeaderOrFooterRowText(normText: string): boolean {
+  if (!normText || normText.length < 2) return true;
+  if (/^\d+([.,]\d+)?$/.test(normText)) return true;
+  return (
+    normText === 'NOME' ||
+    normText === 'NOME COMPLETO' ||
+    normText === 'NOME DE GUERRA' ||
+    normText === 'GUERRA' ||
+    normText === 'MILITAR' ||
+    normText === 'MILITARES' ||
+    normText === 'POSTO/GRAD' ||
+    normText === 'POSTO GRAD' ||
+    normText === 'P/G' ||
+    normText === 'PG' ||
+    normText === 'GRADUACAO' ||
+    normText === 'EFETIVO' ||
+    normText.startsWith('TOTAL') ||
+    normText.startsWith('SUBTOTAL') ||
+    normText.startsWith('LEGENDA') ||
+    normText.startsWith('OBSERVA') ||
+    normText.startsWith('ESCALA DE') ||
+    normText.startsWith('PLANILHA DE') ||
+    normText.startsWith('PREVISAO')
+  );
 }
 
 interface ParsedTabGrid {
   title: string;
-  rows: {
-    value: unknown;
-    note: string;
-    isBlack: boolean;
-  }[][];
+  rows: ParsedCell[][];
 }
 
 function analyzeParsedTabsForNovDec2026(
@@ -1500,146 +2317,264 @@ function analyzeParsedTabsForNovDec2026(
   personnel: PersonnelProfile[]
 ): SpreadsheetNovDecImportPreview {
   const tabsSummary: SpreadsheetTabImportSummary[] = [];
+  const skippedTabs: SpreadsheetSkippedTabInfo[] = [];
   const duties: ImportedDutyAssignment[] = [];
   const seenDutyPersonDates = new Set<string>();
-  const vacationsByPerson = new Map<string, { person: PersonnelProfile; tabTitle: string; dates: string[] }>();
-  const folgaBaselineByPerson = new Map<string, ImportedFolgaBaseline>();
+  const dutyCountByPersonTab = new Map<string, number>();
+  const vacationsByPerson = new Map<
+    string,
+    { person: PersonnelProfile; tabTitle: string; dates: string[] }
+  >();
+  const folgaBaselineByPerson = new Map<
+    string,
+    ImportedFolgaBaseline & { hasNovDecDuties: boolean }
+  >();
   const unmatchedMap = new Map<string, { tabTitle: string; rawName: string }>();
 
   for (const tab of parsedTabs) {
-    if (!isFolgaCandidateTab(tab.title)) continue;
-    const rawValueGrid = tab.rows.map((r) => r.map((c) => c.value));
-    const layout = detectGridLayout(rawValueGrid);
-
-    // Filter strictly to November & December 2026
-    const novDecCols: { date: string; colIndex: number }[] = [];
-    for (const [iso, colIdx] of layout.dateToColIndex.entries()) {
-      if (iso >= IMPORT_WINDOW_START && iso <= IMPORT_WINDOW_END) {
-        novDecCols.push({ date: iso, colIndex: colIdx });
-      }
+    if (!isFolgaCandidateTab(tab.title)) {
+      skippedTabs.push({ tabTitle: tab.title, reason: 'Aba auxiliar/sistema ignorada.' });
+      continue;
     }
-    novDecCols.sort((a, b) => a.date.localeCompare(b.date));
-    if (novDecCols.length === 0) continue;
 
-    let tabMatchedSoldiers = 0;
+    const sections = detectGridSections(tab.rows, tab.title, personnel);
+    if (sections.length === 0) {
+      skippedTabs.push({
+        tabTitle: tab.title,
+        reason: 'Nenhuma linha de datas reconhecida nesta aba.',
+      });
+      continue;
+    }
+
+    const allDatesOnTab = sections.flatMap((s) => s.dateCols.map((d) => d.date)).sort();
+    const sectionsWithNovDec = sections
+      .map((sec) => {
+        const novDecCols = sec.dateCols
+          .filter((d) => d.date >= IMPORT_WINDOW_START && d.date <= IMPORT_WINDOW_END)
+          .sort((a, b) => a.date.localeCompare(b.date) || a.colIndex - b.colIndex);
+        const preWindowCols = sec.dateCols
+          .filter((d) => d.date < IMPORT_WINDOW_START)
+          .sort((a, b) => b.date.localeCompare(a.date));
+        return { sec, novDecCols, preWindowCols };
+      })
+      .filter((x) => x.novDecCols.length > 0);
+
+    if (sectionsWithNovDec.length === 0) {
+      const minD = allDatesOnTab[0];
+      const maxD = allDatesOnTab[allDatesOnTab.length - 1];
+      skippedTabs.push({
+        tabTitle: tab.title,
+        reason: minD
+          ? `Datas encontradas (${formatIsoDateBrShort(minD)} a ${formatIsoDateBrShort(maxD)}) estão fora de Nov/Dez 2026.`
+          : 'Nenhuma data de Novembro ou Dezembro de 2026 encontrada.',
+      });
+      continue;
+    }
+
+    const tabUniqueDates = new Set<string>();
+    const tabMatchedPersonIds = new Set<string>();
+    const tabVacPersonIds = new Set<string>();
+    const tabFolgaPersonIds = new Set<string>();
     let tabDutiesCount = 0;
-    let tabVacSoldiers = 0;
-    let tabFolgasCount = 0;
 
-    for (let r = layout.dataStartRowIndex; r < tab.rows.length; r += 1) {
-      const rowCells = tab.rows[r] ?? [];
-      const namePart = String(rowCells[layout.nameColIndex]?.value ?? '').trim();
-      const rankPart =
-        layout.rankColIndex !== null
-          ? String(rowCells[layout.rankColIndex]?.value ?? '').trim()
-          : '';
-      const rawName = [rankPart, namePart].filter(Boolean).join(' ').trim();
-      if (!namePart || namePart.length < 2) continue;
+    for (const { sec, novDecCols, preWindowCols } of sectionsWithNovDec) {
+      for (const nd of novDecCols) tabUniqueDates.add(nd.date);
 
-      const normName = normalizeMilitaryText(namePart);
-      if (
-        normName === 'NOME' ||
-        normName === 'NOME DE GUERRA' ||
-        normName === 'MILITAR' ||
-        normName === 'POSTO/GRAD' ||
-        normName === 'P/G' ||
-        normName === 'GRADUACAO' ||
-        normName.startsWith('TOTAL') ||
-        normName.startsWith('LEGENDA') ||
-        /^\d+$/.test(normName)
-      ) {
-        continue;
-      }
+      let lastSeenRank = '';
 
-      const ident = matchSoldierLabelToPersonnel(rawName, personnel, tab.title);
-      if (!ident.person) {
-        unmatchedMap.set(`${tab.title}|${normName}`, { tabTitle: tab.title, rawName });
-        continue;
-      }
+      for (let r = sec.dataStartRowIndex; r <= sec.dataEndRowIndex; r += 1) {
+        const rowCells = tab.rows[r] ?? [];
+        const namePart = String(
+          rowCells[sec.nameColIndex]?.value ?? rowCells[sec.nameColIndex]?.formattedText ?? ''
+        ).trim();
+        const secondaryPart =
+          sec.secondaryNameColIndex !== null
+            ? String(
+                rowCells[sec.secondaryNameColIndex]?.value ??
+                  rowCells[sec.secondaryNameColIndex]?.formattedText ??
+                  ''
+              ).trim()
+            : '';
+        const rawRankPart =
+          sec.rankColIndex !== null
+            ? String(
+                rowCells[sec.rankColIndex]?.value ?? rowCells[sec.rankColIndex]?.formattedText ?? ''
+              ).trim()
+            : '';
 
-      const person = ident.person;
-      tabMatchedSoldiers += 1;
+        if (rawRankPart && isPureRankCell(rawRankPart)) {
+          lastSeenRank = rawRankPart;
+        }
 
-      const personVacDates: string[] = [];
-      let seenDutyInWindow = false;
-      let capturedBaseline = false;
+        const primaryName = namePart || secondaryPart;
+        if (!primaryName || primaryName.length < 2) continue;
 
-      for (const { date, colIndex } of novDecCols) {
-        const cell = rowCells[colIndex] ?? { value: '', note: '', isBlack: false };
-        const rawVal = cell.value;
-        const textVal = String(rawVal ?? '').trim();
-
-        // 1. Black cell OR explicit FÉRIAS text -> Vacation day
-        if (cell.isBlack || isVacationText(textVal)) {
-          personVacDates.push(date);
+        if (isPureRankCell(primaryName)) {
+          lastSeenRank = primaryName;
           continue;
         }
 
-        // 2. Duty marker (X, SV, etc.) -> Generic SV date for folga matrix (without specifying which service)
-        if (isDutyMarkerText(textVal)) {
-          seenDutyInWindow = true;
-          const uniqueKey = `${person.id}|${date}`;
-          if (!seenDutyPersonDates.has(uniqueKey)) {
-            seenDutyPersonDates.add(uniqueKey);
-            duties.push({
-              tabTitle: tab.title,
-              date,
-              person,
-              rawMarker: textVal,
-              note: cell.note,
-            });
-            tabDutiesCount += 1;
+        const normPrimary = normalizeMilitaryText(primaryName);
+        if (isHeaderOrFooterRowText(normPrimary)) {
+          continue;
+        }
+
+        const effectiveRankPart = rawRankPart || (sec.rankColIndex !== null ? lastSeenRank : lastSeenRank);
+        const rawName = [effectiveRankPart, primaryName].filter(Boolean).join(' ').trim();
+        const ident = matchSoldierLabelToPersonnel(
+          rawName,
+          personnel,
+          tab.title,
+          secondaryPart !== primaryName ? secondaryPart : ''
+        );
+
+        if (!ident.person) {
+          unmatchedMap.set(`${tab.title}|${normPrimary}`, { tabTitle: tab.title, rawName });
+          continue;
+        }
+
+        const person = ident.person;
+        tabMatchedPersonIds.add(person.id);
+
+        const personVacDates: string[] = [];
+        let seenDutyInWindow = false;
+        let personDutiesThisRow = 0;
+        let baselineCandidate: ImportedFolgaBaseline | null = null;
+        let prevWasDuty = false;
+
+        for (let idx = 0; idx < novDecCols.length; idx += 1) {
+          const { date, colIndex } = novDecCols[idx];
+          const cell = rowCells[colIndex] ?? {
+            value: '',
+            formattedText: '',
+            formula: '',
+            note: '',
+            isBlack: false,
+          };
+          const textVal = String(cell.value ?? '').trim() || cell.formattedText.trim();
+
+          // 1. Black cell OR explicit FÉRIAS text -> Vacation day
+          if (cell.isBlack || isVacationText(textVal)) {
+            personVacDates.push(date);
+            prevWasDuty = false;
+            continue;
           }
-          continue;
-        }
 
-        // 3. Numeric folga count BEFORE first Nov/Dec duty -> Baseline folga seed date
-        if (!seenDutyInWindow && !capturedBaseline) {
-          const num =
-            typeof rawVal === 'number'
-              ? rawVal
-              : /^\d+$/.test(textVal)
-              ? Number(textVal)
-              : NaN;
-          if (Number.isInteger(num) && num >= 1 && num <= 400) {
-            const seedDate = addDaysIso(date, -num);
-            if (!folgaBaselineByPerson.has(person.id)) {
-              folgaBaselineByPerson.set(person.id, {
+          // 2. Duty marker (X, SV, S/V, P, V, *, etc.) OR zero-indexed SV ("0" followed by "1" on next calendar day)
+          const folgaNum = parseCellFolgaNumber(cell);
+          let isZeroIndexedDuty = false;
+          if (folgaNum === 0 && !prevWasDuty) {
+            const nextDateIso = addDaysIso(date, 1);
+            const nextCol = novDecCols.find(
+              (nc, ncIdx) => ncIdx > idx && nc.date === nextDateIso
+            );
+            if (nextCol) {
+              const nextCell = rowCells[nextCol.colIndex];
+              if (nextCell && parseCellFolgaNumber(nextCell) === 1) {
+                isZeroIndexedDuty = true;
+              }
+            }
+          }
+
+          if (isDutyMarkerText(textVal) || isZeroIndexedDuty) {
+            seenDutyInWindow = true;
+            prevWasDuty = true;
+            personDutiesThisRow += 1;
+            const uniqueKey = `${person.id}|${date}`;
+            if (!seenDutyPersonDates.has(uniqueKey)) {
+              seenDutyPersonDates.add(uniqueKey);
+              duties.push({
+                tabTitle: tab.title,
+                date,
+                person,
+                rawMarker: isZeroIndexedDuty ? '0' : textVal,
+                note: cell.note,
+              });
+              tabDutiesCount += 1;
+            }
+            continue;
+          }
+
+          prevWasDuty = false;
+
+          // 3. First positive numeric folga BEFORE first Nov/Dec duty -> Baseline folga seed date
+          if (!seenDutyInWindow && !baselineCandidate) {
+            if (Number.isInteger(folgaNum) && folgaNum >= 1 && folgaNum <= 500) {
+              baselineCandidate = {
                 person,
                 tabTitle: tab.title,
                 referenceDate: date,
-                folgaDaysOnRefDate: num,
-                computedFolgaSeedDate: seedDate,
-              });
-              tabFolgasCount += 1;
+                folgaDaysOnRefDate: folgaNum,
+                computedFolgaSeedDate: addDaysIso(date, -folgaNum),
+              };
             }
-            capturedBaseline = true;
           }
         }
-      }
 
-      if (personVacDates.length > 0) {
-        const existing = vacationsByPerson.get(person.id);
-        if (existing) {
-          existing.dates.push(...personVacDates);
-        } else {
-          vacationsByPerson.set(person.id, {
-            person,
-            tabTitle: tab.title,
-            dates: personVacDates,
-          });
-          tabVacSoldiers += 1;
+        // Fallback baseline from last pre-Nov column (e.g. 2026-10-31) if Nov/Dec had no number before first SV
+        if (!baselineCandidate && preWindowCols.length > 0) {
+          for (const preCol of preWindowCols.slice(0, 7)) {
+            const preCell = rowCells[preCol.colIndex];
+            if (!preCell || preCell.isBlack) continue;
+            const preNum = parseCellFolgaNumber(preCell);
+            if (Number.isInteger(preNum) && preNum >= 0 && preNum <= 500) {
+              baselineCandidate = {
+                person,
+                tabTitle: tab.title,
+                referenceDate: preCol.date,
+                folgaDaysOnRefDate: preNum,
+                computedFolgaSeedDate: addDaysIso(preCol.date, -preNum),
+              };
+              break;
+            }
+          }
+        }
+
+        if (personDutiesThisRow > 0) {
+          const prevCnt = dutyCountByPersonTab.get(`${person.id}|${tab.title}`) ?? 0;
+          dutyCountByPersonTab.set(`${person.id}|${tab.title}`, prevCnt + personDutiesThisRow);
+        }
+
+        if (baselineCandidate) {
+          const existingBase = folgaBaselineByPerson.get(person.id);
+          const curHasDuties = personDutiesThisRow > 0;
+          const shouldReplace =
+            !existingBase ||
+            (curHasDuties && !existingBase.hasNovDecDuties) ||
+            (curHasDuties === existingBase.hasNovDecDuties &&
+              baselineCandidate.computedFolgaSeedDate > existingBase.computedFolgaSeedDate);
+          if (shouldReplace) {
+            folgaBaselineByPerson.set(person.id, {
+              ...baselineCandidate,
+              hasNovDecDuties: curHasDuties,
+            });
+            tabFolgaPersonIds.add(person.id);
+          }
+        }
+
+        if (personVacDates.length > 0) {
+          tabVacPersonIds.add(person.id);
+          const existing = vacationsByPerson.get(person.id);
+          if (existing) {
+            existing.dates.push(...personVacDates);
+          } else {
+            vacationsByPerson.set(person.id, {
+              person,
+              tabTitle: tab.title,
+              dates: personVacDates,
+            });
+          }
         }
       }
     }
 
     tabsSummary.push({
       tabTitle: tab.title,
-      datesFoundCount: novDecCols.length,
-      matchedSoldiersCount: tabMatchedSoldiers,
+      datesFoundCount: tabUniqueDates.size,
+      matchedSoldiersCount: tabMatchedPersonIds.size,
       dutiesCount: tabDutiesCount,
-      vacationSoldiersCount: tabVacSoldiers,
-      folgasCount: tabFolgasCount,
+      vacationSoldiersCount: tabVacPersonIds.size,
+      folgasCount: tabFolgaPersonIds.size,
     });
   }
 
@@ -1664,10 +2599,14 @@ function analyzeParsedTabsForNovDec2026(
   return {
     fileName,
     fileFormat,
+    totalTabsScanned: parsedTabs.length,
     tabs: tabsSummary,
+    skippedTabs,
     duties,
     vacations,
-    folgaBaselines: Array.from(folgaBaselineByPerson.values()),
+    folgaBaselines: Array.from(folgaBaselineByPerson.values()).map(
+      ({ hasNovDecDuties: _ignored, ...rest }) => rest
+    ),
     unmatchedNames: Array.from(unmatchedMap.values()),
   };
 }
@@ -1684,19 +2623,20 @@ export async function parseNovDec2026FromExcelBuffer(
 
   const parsedTabs: ParsedTabGrid[] = [];
   for (const ws of workbook.worksheets) {
-    if (!isFolgaCandidateTab(ws.name)) continue;
-    const maxRow = Math.min(ws.rowCount || 0, 500);
-    const maxCol = Math.min(ws.columnCount || 0, 1200);
-    if (maxRow < 2 || maxCol < 2) continue;
+    const maxRow = Math.min(Math.max(ws.actualRowCount || 0, ws.rowCount || 0), 1000);
+    const maxCol = Math.min(Math.max(ws.actualColumnCount || 0, ws.columnCount || 0), 4000);
 
-    const rows: ParsedTabGrid['rows'] = [];
+    const rows: ParsedCell[][] = [];
     for (let r = 1; r <= maxRow; r += 1) {
       const row = ws.getRow(r);
-      const rowArr: { value: unknown; note: string; isBlack: boolean }[] = [];
+      const rowArr: ParsedCell[] = [];
       for (let c = 1; c <= maxCol; c += 1) {
         const cell = row.getCell(c);
+        const rawVal = extractExcelCellRawValue(cell.value);
         rowArr.push({
-          value: extractExcelCellRawValue(cell.value),
+          value: rawVal,
+          formattedText: extractExcelCellFormattedText(cell, rawVal),
+          formula: extractExcelCellFormula(cell.value),
           note: extractExcelCellNote(cell),
           isBlack: isExcelCellBlackFill(cell),
         });
@@ -1712,7 +2652,7 @@ export async function parseNovDec2026FromExcelBuffer(
 /**
  * Fetches the linked workbook (`1jBjur4nCx9KN-SzaXZiL3c6CRZ00po_7`) directly from Google Drive / Sheets
  * and extracts strictly November & December 2026 generic SV dates, baseline folgas, and black-shaded Férias
- * for the folga matrix (leaving specific service tables untouched).
+ * for ALL rank & Adjunto tabs in the workbook (leaving specific service tables untouched).
  */
 export async function importNovDec2026FromLinkedSpreadsheet(
   accessToken: string,
@@ -1725,9 +2665,9 @@ export async function importNovDec2026FromLinkedSpreadsheet(
     return await parseNovDec2026FromExcelBuffer(buffer, fileMeta.name, personnel);
   }
 
-  // Native Google Sheets API v4 with includeGridData=true to read cell colors (black = Férias), values & notes
+  // Native Google Sheets API v4 with includeGridData=true to read cell colors (black = Férias), values & notes across all tabs
   const fields = encodeURIComponent(
-    'sheets(properties(title),data(rowData(values(effectiveValue,formattedValue,note,effectiveFormat(backgroundColor,backgroundColorStyle),userEnteredFormat(backgroundColor,backgroundColorStyle)))))'
+    'sheets(properties(title),data(rowData(values(effectiveValue,userEnteredValue,formattedValue,note,effectiveFormat(backgroundColor,backgroundColorStyle),userEnteredFormat(backgroundColor,backgroundColorStyle)))))'
   );
   const fullSheet = await sheetsFetch<{
     sheets?: {
@@ -1739,6 +2679,9 @@ export async function importNovDec2026FromLinkedSpreadsheet(
               numberValue?: number;
               stringValue?: string;
               boolValue?: boolean;
+            };
+            userEnteredValue?: {
+              formulaValue?: string;
             };
             formattedValue?: string;
             note?: string;
@@ -1765,10 +2708,9 @@ export async function importNovDec2026FromLinkedSpreadsheet(
   const parsedTabs: ParsedTabGrid[] = [];
   for (const sheet of fullSheet.sheets ?? []) {
     const title = String(sheet.properties?.title ?? '');
-    if (!isFolgaCandidateTab(title)) continue;
     const rowData = sheet.data?.[0]?.rowData ?? [];
-    const rows: ParsedTabGrid['rows'] = rowData.slice(0, 500).map((rd) =>
-      (rd.values ?? []).slice(0, 1200).map((cell) => {
+    const rows: ParsedCell[][] = rowData.slice(0, 1000).map((rd) =>
+      (rd.values ?? []).slice(0, 4000).map((cell) => {
         const eff = cell.effectiveValue;
         const val =
           eff?.numberValue !== undefined
@@ -1778,6 +2720,8 @@ export async function importNovDec2026FromLinkedSpreadsheet(
             : cell.formattedValue ?? '';
         return {
           value: val,
+          formattedText: String(cell.formattedValue ?? '').trim(),
+          formula: String(cell.userEnteredValue?.formulaValue ?? ''),
           note: String(cell.note ?? '').trim(),
           isBlack: isSheetsApiCellBlackFill(cell),
         };

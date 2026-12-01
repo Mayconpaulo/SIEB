@@ -159,6 +159,7 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
       compactModal
         ? null
         : getRestoredSlice<{
+            groupMode?: 'service' | 'rank';
             activeSheet?: MatrixSheetId;
             activeScheduleId?: string;
             activeColumnId?: string;
@@ -176,6 +177,19 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
           }>('matrix'),
     [compactModal]
   );
+
+  const defaultGroupMode: 'service' | 'rank' =
+    isAdmin || Boolean(initialScheduleId) ? 'service' : 'rank';
+
+  const [groupMode, setGroupMode] = useState<'service' | 'rank'>(
+    compactModal
+      ? defaultGroupMode
+      : restoredMatrix?.groupMode === 'service' || restoredMatrix?.groupMode === 'rank'
+      ? restoredMatrix.groupMode
+      : defaultGroupMode
+  );
+
+  const isServiceMode = groupMode === 'service' && schedules.length > 0;
 
   const safeInitialSheet: MatrixSheetId = useMemo(() => {
     const candidate = restoredMatrix?.activeSheet;
@@ -251,11 +265,11 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
   );
 
   useEffect(() => {
-    if (isAdmin && schedules.length > 0 && !schedules.some((s) => s.id === activeScheduleId)) {
+    if (isServiceMode && schedules.length > 0 && !schedules.some((s) => s.id === activeScheduleId)) {
       setActiveScheduleId(schedules[0].id);
       setActiveColumnId('all');
     }
-  }, [isAdmin, schedules, activeScheduleId]);
+  }, [isServiceMode, schedules, activeScheduleId]);
 
   const activeColumn = useMemo(
     () =>
@@ -268,6 +282,7 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
   useEffect(() => {
     setVisibleRows(60);
   }, [
+    groupMode,
     activeSheet,
     activeScheduleId,
     activeColumnId,
@@ -299,6 +314,7 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
   const [vacFormError, setVacFormError] = useState('');
 
   const matrixSnapshotRef = useRef({
+    groupMode,
     activeSheet,
     activeScheduleId,
     activeColumnId,
@@ -315,6 +331,7 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
     editingDay,
   });
   matrixSnapshotRef.current = {
+    groupMode,
     activeSheet,
     activeScheduleId,
     activeColumnId,
@@ -354,7 +371,7 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
     return { startDate: customStart, endDate: customEnd };
   }, [periodMode, selectedYear, selectedMonth0, customStart, customEnd]);
 
-  const effectiveRankFilter = isAdmin || activeSheet === 'all' ? rankFilter : 'all';
+  const effectiveRankFilter = isServiceMode || activeSheet === 'all' ? rankFilter : 'all';
 
   const matrix = useMemo(
     () =>
@@ -368,9 +385,9 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
         endDate: activeRange.endDate,
         filters: {
           searchQuery,
-          rankGroup: isAdmin ? null : activeSheetDef.ranks,
+          rankGroup: isServiceMode ? null : activeSheetDef.ranks,
           scheduleFilter:
-            isAdmin && activeSchedule
+            isServiceMode && activeSchedule
               ? {
                   scheduleId: activeSchedule.id,
                   columnId: activeColumn ? activeColumn.id : 'all',
@@ -389,7 +406,7 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
       activeRange.startDate,
       activeRange.endDate,
       searchQuery,
-      isAdmin,
+      isServiceMode,
       activeSheetDef.ranks,
       activeSchedule,
       activeColumn,
@@ -573,7 +590,7 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
     );
   };
 
-  const headingTitle = isAdmin
+  const headingTitle = isServiceMode
     ? activeColumn
       ? activeColumn.label
       : activeSchedule?.name ?? 'Escalas de Serviço'
@@ -655,26 +672,159 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
         </div>
       </div>
 
-      {/* Admin: Schedule & Service Selector | Public: Rank Sheet Selector */}
-      {isAdmin ? (
-        <div className="space-y-2.5">
+      {/* View Mode Switcher (Por Serviço vs Por Graduação) + Active Selector */}
+      <div className="space-y-2.5">
+        {schedules.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div
+              role="group"
+              aria-label="Modo de visualização da planilha de folga"
+              className="btl-tab-track inline-flex items-center gap-1 p-1"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupMode('service');
+                  setRankFilter('all');
+                }}
+                className={`relative inline-flex items-center min-h-[34px] px-3 py-1 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                  isServiceMode ? 'text-[#F1F5F3]' : 'text-[#A4B3AB] hover:text-[#F1F5F3]'
+                }`}
+              >
+                {isServiceMode && (
+                  <motion.span
+                    layoutId={compactModal ? 'matrix-group-mode-modal' : 'matrix-group-mode'}
+                    transition={SPRING_TAB}
+                    className="absolute inset-0 rounded-lg bg-[#24533C] border border-[#367657]"
+                  />
+                )}
+                <span className="relative z-10">Por Serviço</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupMode('rank');
+                  setRankFilter('all');
+                }}
+                className={`relative inline-flex items-center min-h-[34px] px-3 py-1 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                  !isServiceMode ? 'text-[#F1F5F3]' : 'text-[#A4B3AB] hover:text-[#F1F5F3]'
+                }`}
+              >
+                {!isServiceMode && (
+                  <motion.span
+                    layoutId={compactModal ? 'matrix-group-mode-modal' : 'matrix-group-mode'}
+                    transition={SPRING_TAB}
+                    className="absolute inset-0 rounded-lg bg-[#24533C] border border-[#367657]"
+                  />
+                )}
+                <span className="relative z-10">Por Graduação</span>
+              </button>
+            </div>
+            <span className="text-[11px] text-[#8E9E95]">
+              {isServiceMode
+                ? 'Exibindo folga agrupada por escala / serviço'
+                : 'Exibindo folga agrupada por posto / graduação'}
+            </span>
+          </div>
+        )}
+
+        {isServiceMode ? (
+          <div className="space-y-2.5">
+            <div
+              role="tablist"
+              aria-label="Planilhas de folga por escala de serviço"
+              className="btl-tab-track flex items-center gap-1 overflow-x-auto schedule-scroll p-1"
+            >
+              {schedules.map((sched) => {
+                const isSelected = activeSchedule?.id === sched.id;
+                return (
+                  <button
+                    key={sched.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    onClick={() => {
+                      setActiveScheduleId(sched.id);
+                      setActiveColumnId('all');
+                      setRankFilter('all');
+                    }}
+                    className={`relative inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs sm:text-[13px] font-medium rounded-lg whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                      isSelected ? 'text-[#F1F5F3]' : 'text-[#A4B3AB] hover:text-[#F1F5F3]'
+                    }`}
+                  >
+                    {isSelected && (
+                      <motion.span
+                        layoutId={
+                          compactModal ? 'matrix-admin-schedule-tab-modal' : 'matrix-admin-schedule-tab'
+                        }
+                        transition={SPRING_TAB}
+                        className="absolute inset-0 rounded-lg bg-[#1C2521] border border-[#63512C]"
+                      />
+                    )}
+                    <span className="relative z-10">{sched.name}</span>
+                    <span
+                      className={`relative z-10 font-mono text-[10px] tabular-nums ${
+                        isSelected ? 'text-[#DFBE78]' : 'text-[#6E7E76]'
+                      }`}
+                    >
+                      {sched.columns.length}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeSchedule && activeSchedule.columns.length > 1 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto schedule-scroll pb-0.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveColumnId('all')}
+                  className={`min-h-[32px] px-3 py-1 rounded-lg text-xs font-medium whitespace-nowrap border transition-colors cursor-pointer shrink-0 ${
+                    activeColumnId === 'all'
+                      ? 'bg-[#24533C] border-[#367657] text-[#F1F5F3]'
+                      : 'bg-[#111614] border-[#1F2924] text-[#A4B3AB] hover:text-[#F1F5F3] hover:border-[#374840]'
+                  }`}
+                >
+                  Todos os serviços ({activeSchedule.columns.length})
+                </button>
+                {activeSchedule.columns.map((col) => {
+                  const isSelected = activeColumnId === col.id;
+                  return (
+                    <button
+                      key={col.id}
+                      type="button"
+                      onClick={() => setActiveColumnId(col.id)}
+                      className={`min-h-[32px] px-3 py-1 rounded-lg text-xs font-medium whitespace-nowrap border transition-colors cursor-pointer shrink-0 ${
+                        isSelected
+                          ? 'bg-[#1C2521] border-[#63512C] text-[#DFBE78]'
+                          : 'bg-[#111614] border-[#1F2924] text-[#A4B3AB] hover:text-[#F1F5F3] hover:border-[#374840]'
+                      }`}
+                    >
+                      {col.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : (
           <div
             role="tablist"
-            aria-label="Planilhas de folga por escala de serviço"
+            aria-label="Planilhas por graduação"
             className="btl-tab-track flex items-center gap-1 overflow-x-auto schedule-scroll p-1"
           >
-            {schedules.map((sched) => {
-              const isSelected = activeSchedule?.id === sched.id;
+            {MATRIX_RANK_SHEETS.map((sheet) => {
+              const isSelected = activeSheet === sheet.id;
+              const count = sheetCounts[sheet.id] ?? 0;
               return (
                 <button
-                  key={sched.id}
+                  key={sheet.id}
                   type="button"
                   role="tab"
                   aria-selected={isSelected}
                   onClick={() => {
-                    setActiveScheduleId(sched.id);
-                    setActiveColumnId('all');
-                    setRankFilter('all');
+                    setActiveSheet(sheet.id);
+                    if (sheet.id !== 'all') setRankFilter('all');
                   }}
                   className={`relative inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs sm:text-[13px] font-medium rounded-lg whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
                     isSelected ? 'text-[#F1F5F3]' : 'text-[#A4B3AB] hover:text-[#F1F5F3]'
@@ -682,100 +832,25 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
                 >
                   {isSelected && (
                     <motion.span
-                      layoutId="matrix-admin-schedule-tab"
+                      layoutId={compactModal ? 'matrix-rank-sheet-tab-modal' : 'matrix-rank-sheet-tab'}
                       transition={SPRING_TAB}
                       className="absolute inset-0 rounded-lg bg-[#1C2521] border border-[#63512C]"
                     />
                   )}
-                  <span className="relative z-10">{sched.name}</span>
+                  <span className="relative z-10">{sheet.tabLabel}</span>
                   <span
                     className={`relative z-10 font-mono text-[10px] tabular-nums ${
                       isSelected ? 'text-[#DFBE78]' : 'text-[#6E7E76]'
                     }`}
                   >
-                    {sched.columns.length}
+                    {count}
                   </span>
                 </button>
               );
             })}
           </div>
-
-          {activeSchedule && activeSchedule.columns.length > 1 && (
-            <div className="flex items-center gap-1.5 overflow-x-auto schedule-scroll pb-0.5">
-              <button
-                type="button"
-                onClick={() => setActiveColumnId('all')}
-                className={`min-h-[32px] px-3 py-1 rounded-lg text-xs font-medium whitespace-nowrap border transition-colors cursor-pointer shrink-0 ${
-                  activeColumnId === 'all'
-                    ? 'bg-[#24533C] border-[#367657] text-[#F1F5F3]'
-                    : 'bg-[#111614] border-[#1F2924] text-[#A4B3AB] hover:text-[#F1F5F3] hover:border-[#374840]'
-                }`}
-              >
-                Todos os serviços ({activeSchedule.columns.length})
-              </button>
-              {activeSchedule.columns.map((col) => {
-                const isSelected = activeColumnId === col.id;
-                return (
-                  <button
-                    key={col.id}
-                    type="button"
-                    onClick={() => setActiveColumnId(col.id)}
-                    className={`min-h-[32px] px-3 py-1 rounded-lg text-xs font-medium whitespace-nowrap border transition-colors cursor-pointer shrink-0 ${
-                      isSelected
-                        ? 'bg-[#1C2521] border-[#63512C] text-[#DFBE78]'
-                        : 'bg-[#111614] border-[#1F2924] text-[#A4B3AB] hover:text-[#F1F5F3] hover:border-[#374840]'
-                    }`}
-                  >
-                    {col.label}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      ) : (
-        <div
-          role="tablist"
-          aria-label="Planilhas por graduação"
-          className="btl-tab-track flex items-center gap-1 overflow-x-auto schedule-scroll p-1"
-        >
-          {MATRIX_RANK_SHEETS.map((sheet) => {
-            const isSelected = activeSheet === sheet.id;
-            const count = sheetCounts[sheet.id] ?? 0;
-            return (
-              <button
-                key={sheet.id}
-                type="button"
-                role="tab"
-                aria-selected={isSelected}
-                onClick={() => {
-                  setActiveSheet(sheet.id);
-                  if (sheet.id !== 'all') setRankFilter('all');
-                }}
-                className={`relative inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs sm:text-[13px] font-medium rounded-lg whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
-                  isSelected ? 'text-[#F1F5F3]' : 'text-[#A4B3AB] hover:text-[#F1F5F3]'
-                }`}
-              >
-                {isSelected && (
-                  <motion.span
-                    layoutId="matrix-rank-sheet-tab"
-                    transition={SPRING_TAB}
-                    className="absolute inset-0 rounded-lg bg-[#1C2521] border border-[#63512C]"
-                  />
-                )}
-                <span className="relative z-10">{sheet.tabLabel}</span>
-                <span
-                  className={`relative z-10 font-mono text-[10px] tabular-nums ${
-                    isSelected ? 'text-[#DFBE78]' : 'text-[#6E7E76]'
-                  }`}
-                >
-                  {count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Period Navigation & Filters Bar */}
       <div className="btl-panel p-4 space-y-3">
@@ -939,7 +1014,7 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
             )}
           </div>
 
-          {(isAdmin || activeSheet === 'all') && matrix.availableRanks.length > 1 && (
+          {(isServiceMode || activeSheet === 'all') && matrix.availableRanks.length > 1 && (
             <select
               value={rankFilter}
               onChange={(e) => setRankFilter(e.target.value)}

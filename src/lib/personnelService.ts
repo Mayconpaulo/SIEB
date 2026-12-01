@@ -981,6 +981,9 @@ export async function batchApplySpreadsheetPersonnelData(
   if (updates.length === 0) return 0;
 
   try {
+    const existingSnap = await getDocs(collection(db, 'personnel'));
+    const existingIds = new Set(existingSnap.docs.map((d) => d.id));
+
     const CHUNK = 350;
     let updatedCount = 0;
 
@@ -990,7 +993,7 @@ export async function batchApplySpreadsheetPersonnelData(
 
       for (const item of slice) {
         const ref = doc(db, 'personnel', item.person.id);
-        const snap = await getDoc(ref);
+        const exists = existingIds.has(item.person.id);
         const cleanBlocked =
           item.blockedPeriods !== undefined
             ? sanitizeBlockedPeriods(item.blockedPeriods)
@@ -1004,7 +1007,7 @@ export async function batchApplySpreadsheetPersonnelData(
             ? sanitizeImportedDutyDates(item.importedDutyDates)
             : sanitizeImportedDutyDates(item.person.importedDutyDates);
 
-        if (snap.exists()) {
+        if (exists) {
           batch.update(ref, {
             ...(item.blockedPeriods !== undefined ? { blockedPeriods: cleanBlocked } : {}),
             ...(cleanSeed ? { folgaSeedDate: cleanSeed } : {}),

@@ -353,11 +353,13 @@ export function sortMilitaryRanks(ranks: string[]): string[] {
 }
 
 export type MatrixSheetId =
+  | 'cap'
   | 'tenentes'
-  | 'sargentos'
+  | 'subten'
   | '1_sgt'
   | '2_sgt'
   | '3_sgt'
+  | 'sargentos'
   | 'cb'
   | 'all';
 
@@ -370,16 +372,22 @@ export interface MatrixRankSheetDef {
 
 export const MATRIX_RANK_SHEETS: readonly MatrixRankSheetDef[] = [
   {
+    id: 'cap',
+    tabLabel: 'Cap',
+    title: 'Capitães',
+    ranks: ['Cap'],
+  },
+  {
     id: 'tenentes',
     tabLabel: 'Tenentes',
     title: 'Tenentes',
-    ranks: ['1º Ten', '2º Ten'],
+    ranks: ['1º Ten', '2º Ten', 'Asp Of'],
   },
   {
-    id: 'sargentos',
-    tabLabel: 'Sargentos',
-    title: 'Sargentos',
-    ranks: ['1º Sgt', '2º Sgt', '3º Sgt'],
+    id: 'subten',
+    tabLabel: 'Subten',
+    title: 'Subtenentes',
+    ranks: ['Subten'],
   },
   {
     id: '1_sgt',
@@ -398,6 +406,12 @@ export const MATRIX_RANK_SHEETS: readonly MatrixRankSheetDef[] = [
     tabLabel: '3º Sgt',
     title: '3º Sargento',
     ranks: ['3º Sgt'],
+  },
+  {
+    id: 'sargentos',
+    tabLabel: 'Sargentos',
+    title: 'Sargentos',
+    ranks: ['Subten', '1º Sgt', '2º Sgt', '3º Sgt'],
   },
   {
     id: 'cb',
