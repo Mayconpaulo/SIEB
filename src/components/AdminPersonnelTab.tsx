@@ -20,6 +20,7 @@ import * as XLSX from 'xlsx';
 import { getRestoredSlice, registerSnapshotProvider } from '../lib/autoUpdate';
 import {
   connectGoogleSheetsPopup,
+  formatGoogleOAuthError,
   getGoogleAccessToken,
   setGoogleAccessToken,
 } from '../lib/firebase';
@@ -342,6 +343,11 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
         setFeedback({
           type: 'error',
           text: 'Permissão do Google Sheets expirada ou não autorizada. Clique novamente para reconectar.',
+        });
+      } else if (typeof (err as { code?: string })?.code === 'string' && (err as { code: string }).code.startsWith('auth/')) {
+        setFeedback({
+          type: 'error',
+          text: formatGoogleOAuthError(err),
         });
       } else {
         onActionError(err);

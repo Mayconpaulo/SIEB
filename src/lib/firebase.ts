@@ -1,7 +1,10 @@
 import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import {
+  browserPopupRedirectResolver,
   getAuth,
   GoogleAuthProvider,
+  initializeAuth,
+  inMemoryPersistence,
   onAuthStateChanged,
   signInWithPopup,
   signOut,
@@ -26,12 +29,6 @@ export const GOOGLE_WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive',
 ] as const;
 
-const googleSheetsProvider = new GoogleAuthProvider();
-for (const scope of GOOGLE_WORKSPACE_SCOPES) {
-  googleSheetsProvider.addScope(scope);
-}
-googleSheetsProvider.setCustomParameters({ prompt: 'select_account' });
-
 const GOOGLE_SHEETS_APP_NAME = 'google-sheets-oauth';
 const ADMIN_CREATOR_APP_NAME = 'admin-account-creator';
 
@@ -42,20 +39,31 @@ function getSecondaryApp(name: string): FirebaseApp {
 }
 
 /**
- * Isolated secondary Firebase Auth instance used solely for obtaining Google Sheets OAuth tokens.
- * Keeping it separate from the primary `auth` ensures connecting Google Sheets NEVER overwrites
- * or signs out the active username+password administrator session.
+ * Isolated secondary Firebase Auth instance used solely for obtaining Google Drive/Sheets OAuth
+ * tokens. Pre-initialized at module load with strictly in-memory persistence so:
+ * 1. Connecting Google NEVER overwrites or touches the active username+password admin session.
+ * 2. There is zero IndexedDB initialization delay before window.open() on mobile Chrome.
  */
-function getGoogleSheetsAuth(): Auth {
-  return getAuth(getSecondaryApp(GOOGLE_SHEETS_APP_NAME));
+function initIsolatedInMemoryAuth(name: string): Auth {
+  const secondaryApp = getSecondaryApp(name);
+  try {
+    return initializeAuth(secondaryApp, {
+      persistence: inMemoryPersistence,
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch {
+    return getAuth(secondaryApp);
+  }
 }
+
+const googleSheetsAuth: Auth = initIsolatedInMemoryAuth(GOOGLE_SHEETS_APP_NAME);
 
 /**
  * Isolated secondary Firebase Auth instance used solely when an active administrator creates
  * additional admin accounts so the primary admin stays signed in uninterrupted.
  */
 export function getAdminCreatorAuth(): Auth {
-  return getAuth(getSecondaryApp(ADMIN_CREATOR_APP_NAME));
+  return initIsolatedInMemoryAuth(ADMIN_CREATOR_APP_NAME);
 }
 
 // Strictly in-memory OAuth access token cache (never stored in localStorage/sessionStorage)
@@ -92,11 +100,8 @@ export async function clearGoogleSheetsSession(): Promise<void> {
     cachedGoogleAccessToken = null;
     notifyTokenListeners();
   }
-  if (getApps().some((item) => item.name === GOOGLE_SHEETS_APP_NAME)) {
-    const sheetsAuth = getAuth(getApp(GOOGLE_SHEETS_APP_NAME));
-    if (sheetsAuth.currentUser) {
-      await signOut(sheetsAuth).catch(() => {});
-    }
+  if (googleSheetsAuth.currentUser) {
+    await signOut(googleSheetsAuth).catch(() => {});
   }
 }
 
@@ -107,15 +112,63 @@ onAuthStateChanged(auth, (user: User | null) => {
 });
 
 /**
- * Triggers a Google OAuth popup on the isolated secondary auth instance to obtain a fresh
- * Google Sheets access token strictly in memory, without affecting the admin's login session.
+ * Formats any Firebase / Google OAuth popup error into a clear, accurate Portuguese message
+ * without masking the underlying cause.
  */
-export async function connectGoogleSheetsPopup(): Promise<{ user: User; accessToken: string }> {
-  const sheetsAuth = getGoogleSheetsAuth();
-  const result = await signInWithPopup(sheetsAuth, googleSheetsProvider);
+export function formatGoogleOAuthError(err: unknown): string {
+  const code = (err as { code?: string })?.code ?? '';
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+
+  if (code === 'auth/popup-blocked') {
+    return 'O navegador bloqueou a janela de login do Google (auth/popup-blocked). Permita pop-ups para este site nas configurações do Chrome e tente novamente, ou baixe a planilha no link acima e use "Ou enviar .xlsx".';
+  }
+  if (code === 'auth/popup-closed-by-user') {
+    return 'A janela de autorização do Google foi fechada antes de concluir (auth/popup-closed-by-user). Se aparecer "O Google não verificou este app", toque em "Avançado" → continuar para autorizar, ou use "Ou enviar .xlsx".';
+  }
+  if (code === 'auth/cancelled-popup-request') {
+    return 'Já existe outra janela de login do Google em andamento (auth/cancelled-popup-request). Feche janelas extras e tente novamente.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return `O domínio atual (${currentHost || 'desconhecido'}) ainda não está autorizado no Firebase Authentication para login Google (auth/unauthorized-domain). Você pode adicionar este domínio em Firebase Console → Authentication → Settings → Authorized domains, ou usar "Ou enviar .xlsx".`;
+  }
+  if (code === 'auth/operation-not-allowed' || code === 'auth/configuration-not-found') {
+    return `O provedor de login Google não está ativado no Firebase Authentication (${code}). Ative o provedor Google no Firebase Console ou use "Ou enviar .xlsx".`;
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Sem conexão ao tentar autenticar com o Google (auth/network-request-failed). Verifique sua internet e tente novamente.';
+  }
+  if (code === 'auth/internal-error') {
+    return 'O navegador interrompeu a comunicação com a janela do Google (auth/internal-error). Se estiver usando como atalho instalado ou aba anônima com cookies bloqueados, abra no Chrome normal ou use "Ou enviar .xlsx".';
+  }
+  if (code) {
+    return `Não foi possível concluir a autorização do Google (${code}). Tente novamente ou use "Ou enviar .xlsx".`;
+  }
+  return rawMessage || 'Não foi possível obter autorização do Google Drive / Planilhas.';
+}
+
+/**
+ * Triggers a Google OAuth popup on the pre-initialized in-memory secondary auth instance to obtain
+ * a fresh Google Drive/Sheets access token strictly in memory, without affecting the admin session.
+ */
+export async function connectGoogleSheetsPopup(options?: {
+  forceConsent?: boolean;
+}): Promise<{ user: User; accessToken: string }> {
+  const provider = new GoogleAuthProvider();
+  for (const scope of GOOGLE_WORKSPACE_SCOPES) {
+    provider.addScope(scope);
+  }
+  provider.setCustomParameters({
+    prompt: options?.forceConsent ? 'consent select_account' : 'select_account',
+    include_granted_scopes: 'true',
+  });
+
+  const result = await signInWithPopup(googleSheetsAuth, provider);
   const credential = GoogleAuthProvider.credentialFromResult(result);
   if (!credential?.accessToken) {
-    throw new Error('Não foi possível obter autorização do Google Sheets.');
+    throw new Error(
+      'O Google concluiu o login, mas não retornou permissão de acesso ao Drive e Planilhas. Tente novamente.'
+    );
   }
   setGoogleAccessToken(credential.accessToken);
   return { user: result.user, accessToken: credential.accessToken };

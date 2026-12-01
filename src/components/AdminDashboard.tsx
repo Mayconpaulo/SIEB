@@ -54,6 +54,7 @@ import {
 } from '../lib/autoUpdate';
 import {
   connectGoogleSheetsPopup,
+  formatGoogleOAuthError,
   setGoogleAccessToken,
   subscribeGoogleAccessToken,
 } from '../lib/firebase';
@@ -1021,12 +1022,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleConnectGoogleSheets = async (): Promise<string | null> => {
+  const handleConnectGoogleSheets = async (options?: {
+    rethrow?: boolean;
+    forceConsent?: boolean;
+  }): Promise<string | null> => {
     if (connectingGoogleSheets) return googleAccessToken;
     setConnectingGoogleSheets(true);
     setFeedback(null);
     try {
-      const res = await connectGoogleSheetsPopup();
+      const res = await connectGoogleSheetsPopup({ forceConsent: options?.forceConsent });
       const token = res?.accessToken ?? null;
       if (token) {
         setFeedback({
@@ -1034,27 +1038,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           text: 'Google Drive / Planilhas conectado. Alterações publicadas e férias (células em preto) serão espelhadas diretamente na planilha vinculada.',
         });
         return token;
-      } else {
-        setFeedback({
-          type: 'error',
-          text: 'Não foi possível obter a permissão do Google Drive / Planilhas. Tente novamente.',
-        });
-        return null;
       }
+      const msg =
+        'Não foi possível obter a permissão do Google Drive / Planilhas. Tente novamente.';
+      setFeedback({ type: 'error', text: msg });
+      if (options?.rethrow) {
+        throw new Error(msg);
+      }
+      return null;
     } catch (err: unknown) {
-      const code = (err as { code?: string })?.code;
-      if (code === 'auth/popup-closed-by-user') {
-        setFeedback({
-          type: 'error',
-          text: 'Autorização do Google cancelada.',
-        });
-      } else if (code === 'auth/popup-blocked') {
-        setFeedback({
-          type: 'error',
-          text: 'O navegador bloqueou o pop-up do Google. Permita pop-ups para este site e tente novamente.',
-        });
-      } else {
-        handleActionError(err);
+      const message = formatGoogleOAuthError(err);
+      setFeedback({ type: 'error', text: message });
+      if (options?.rethrow) {
+        throw new Error(message);
       }
       return null;
     } finally {
@@ -3556,7 +3552,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         adminToken={adminToken}
         isCloudSynced={isCloudSynced}
         googleAccessToken={googleAccessToken}
-        onConnectGoogle={handleConnectGoogleSheets}
+        onConnectGoogle={(opts) => handleConnectGoogleSheets({ ...opts, rethrow: true })}
         onGoogleTokenExpired={() => setGoogleAccessToken(null)}
         personnel={personnel}
         onImported={({ dutiesApplied, vacationsApplied, folgasApplied }) => {

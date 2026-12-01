@@ -57,7 +57,7 @@ export default defineConfig(() => {
           cleanupOutdatedCaches: true,
           skipWaiting: true,
           clientsClaim: true,
-          navigateFallbackDenylist: [/^\/api\//, /^\/version\.json$/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/__\//, /^\/version\.json$/],
           runtimeCaching: [
             {
               urlPattern: /\/version\.json(\?.*)?$/i,
