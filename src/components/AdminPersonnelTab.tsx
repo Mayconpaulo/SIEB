@@ -1,11 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  ArrowDownUp,
+  CheckCircle2,
   CloudUpload,
   FileSpreadsheet,
   Pencil,
   Plus,
   Search,
+  ShieldAlert,
+  Trash2,
+  Umbrella,
   Upload,
   UserCheck,
   UserMinus,
@@ -25,8 +30,13 @@ import {
 import {
   buildImportMergePlan,
   comparePersonnelBySeniority,
+  formatIsoDateBrShort,
   formatPersonnelDisplay,
+  getPersonVacationPeriods,
+  getRankOrder,
+  isVacationPeriod,
   normalizeMilitaryText,
+  normalizeRankLabel,
   parseMilitaryInput,
   parseProgressiveSearchQuery,
   scoreProgressivePersonnelMatch,
@@ -45,12 +55,18 @@ import {
   BLUEPRINT_LIMITS,
   MILITARY_RANKS,
   SCALE_MODE_LABELS,
-  type ImportPreviewItem,
+  type BlockedPeriod,
   type ImportRowCandidate,
   type PersonnelProfile,
   type PersonnelScaleMode,
   type ScheduleModel,
 } from '../types/schedule';
+import {
+  computeSeniorityOrderForPlacement,
+  getSameRankPeers,
+  inferInitialPlacement,
+  SenioritySelector,
+} from './ConfirmNewPersonnelModal';
 
 interface AdminPersonnelTabProps {
   adminToken: string;
@@ -82,6 +98,12 @@ function extractCandidatesFromSheetRows(rows: Record<string, unknown>[]): Import
     const warName = getVal([/GUERRA/, /NOME DE GUERRA/, /NG/]);
     const rank = getVal([/GRAD/, /POSTO/, /P\/G/, /PG/]);
     const company = getVal([/CIA/, /COMPANHIA/, /SU/, /SUBUNIDADE/, /PELOT/]);
+    const ordRaw = getVal([/^ORD$/, /^ANT/, /ANTIGUIDADE/, /^NR$/, /^N[º°]$/]);
+    const parsedOrd = ordRaw ? Number(ordRaw.replace(',', '.')) : NaN;
+    const seniorityOrder =
+      Number.isFinite(parsedOrd) && parsedOrd >= 0.001 && parsedOrd <= 99999
+        ? Math.round(parsedOrd * 1000) / 1000
+        : undefined;
 
     if (fullName || warName) {
       const parsed = !rank ? parseMilitaryInput(fullName || warName) : null;
@@ -90,6 +112,7 @@ function extractCandidatesFromSheetRows(rows: Record<string, unknown>[]): Import
         warName: (warName || (parsed ? parsed.warName : fullName)).toUpperCase(),
         rank: rank || parsed?.rank || '',
         company,
+        ...(seniorityOrder !== undefined ? { seniorityOrder } : {}),
       });
     } else {
       // Fallback: join non-empty cells and parse single-column roster
@@ -104,6 +127,7 @@ function extractCandidatesFromSheetRows(rows: Record<string, unknown>[]): Import
           warName: parsed.warName,
           rank: parsed.rank,
           company: '',
+          ...(seniorityOrder !== undefined ? { seniorityOrder } : {}),
         });
       }
     }
@@ -179,6 +203,10 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
           company: string;
           scaleMode: PersonnelScaleMode;
           assignedScheduleIds?: string[];
+          blockedPeriods?: BlockedPeriod[];
+          seniorityPlacement?: string;
+          seniorityManual?: string;
+          confirmingCreate?: boolean;
         } | null;
       }>('personnel'),
     []
@@ -199,11 +227,24 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
     company: string;
     scaleMode: PersonnelScaleMode;
     assignedScheduleIds: string[];
+    blockedPeriods: BlockedPeriod[];
+    newVacStart: string;
+    newVacEnd: string;
+    vacError?: string;
+    seniorityPlacement: string;
+    seniorityManual: string;
+    confirmingCreate: boolean;
   } | null>(
     restoredPersonnel?.editingPerson
       ? {
           ...restoredPersonnel.editingPerson,
           assignedScheduleIds: restoredPersonnel.editingPerson.assignedScheduleIds ?? [],
+          blockedPeriods: restoredPersonnel.editingPerson.blockedPeriods ?? [],
+          newVacStart: '',
+          newVacEnd: '',
+          seniorityPlacement: restoredPersonnel.editingPerson.seniorityPlacement ?? 'bottom',
+          seniorityManual: restoredPersonnel.editingPerson.seniorityManual ?? '',
+          confirmingCreate: restoredPersonnel.editingPerson.confirmingCreate ?? false,
         }
       : null
   );
@@ -221,8 +262,10 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
   const [showImportModal, setShowImportModal] = useState(false);
   const [isDraggingImportFile, setIsDraggingImportFile] = useState(false);
   const [pasteText, setPasteText] = useState('');
-  const [importPlan, setImportPlan] = useState<ImportPreviewItem[] | null>(null);
+  const [importDraftRows, setImportDraftRows] = useState<ImportRowCandidate[] | null>(null);
   const [importFileName, setImportFileName] = useState('');
+  const [confirmNamesChecked, setConfirmNamesChecked] = useState(false);
+  const [confirmSeniorityChecked, setConfirmSeniorityChecked] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [visibleCount, setVisibleCount] = useState(100);
@@ -287,9 +330,11 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
         });
         return;
       }
-      const plan = buildImportMergePlan(candidates, personnel);
+      const prepared = prepareImportDraftRows(candidates);
       setImportFileName(`Google Sheets — ${sheetTitle}`);
-      setImportPlan(plan);
+      setImportDraftRows(prepared);
+      setConfirmNamesChecked(false);
+      setConfirmSeniorityChecked(false);
       setShowImportModal(true);
     } catch (err) {
       if (err instanceof GoogleSheetsAuthError) {
@@ -347,9 +392,88 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
     [filtered, visibleCount]
   );
 
+  // Helper: assign smart initial seniority numbers to imported candidates (preserving existing or appending after rank)
+  const prepareImportDraftRows = (candidates: ImportRowCandidate[]): ImportRowCandidate[] => {
+    const nextByRank = new Map<string, number>();
+    const getNextForRank = (rank: string): number => {
+      const norm = normalizeMilitaryText(normalizeRankLabel(rank)) || '__NONE__';
+      const existingNext = nextByRank.get(norm);
+      if (existingNext !== undefined) {
+        nextByRank.set(norm, existingNext + 1);
+        return existingNext;
+      }
+      const peers = getSameRankPeers(rank, personnel);
+      const lastOrd =
+        peers.length > 0
+          ? peers[peers.length - 1].seniorityOrder ?? getRankOrder(rank) * 100 + peers.length
+          : getRankOrder(rank) * 100;
+      const start = Math.floor(lastOrd) + 1;
+      nextByRank.set(norm, start + 1);
+      return start;
+    };
+
+    const initialPlan = buildImportMergePlan(candidates, personnel);
+    return initialPlan.map((item) => ({
+      ...item.candidate,
+      seniorityOrder:
+        item.candidate.seniorityOrder ??
+        item.matchedProfile?.seniorityOrder ??
+        getNextForRank(item.candidate.rank),
+    }));
+  };
+
+  const applyBulkSeniorityToImport = (mode: 'doc_order' | 'rank_end') => {
+    if (!importDraftRows) return;
+    if (mode === 'doc_order') {
+      setImportDraftRows(
+        importDraftRows.map((row, idx) => ({
+          ...row,
+          seniorityOrder: idx + 1,
+        }))
+      );
+      return;
+    }
+    const nextByRank = new Map<string, number>();
+    setImportDraftRows(
+      importDraftRows.map((row) => {
+        const norm = normalizeMilitaryText(normalizeRankLabel(row.rank)) || '__NONE__';
+        let nextOrd = nextByRank.get(norm);
+        if (nextOrd === undefined) {
+          const peers = getSameRankPeers(row.rank, personnel);
+          const lastOrd =
+            peers.length > 0
+              ? peers[peers.length - 1].seniorityOrder ?? getRankOrder(row.rank) * 100 + peers.length
+              : getRankOrder(row.rank) * 100;
+          nextOrd = Math.floor(lastOrd) + 1;
+        }
+        nextByRank.set(norm, nextOrd + 1);
+        return { ...row, seniorityOrder: nextOrd };
+      })
+    );
+  };
+
+  const editingComputedSeniority = useMemo(() => {
+    if (!editingPerson) return null;
+    return computeSeniorityOrderForPlacement(
+      editingPerson.seniorityPlacement,
+      editingPerson.seniorityManual,
+      editingPerson.rank,
+      personnel,
+      editingPerson.original?.id
+    );
+  }, [editingPerson, personnel]);
+
   const handleSavePerson = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingPerson) return;
+
+    // For new manual registrations, always ask the admin to confirm full name, war name, and seniority first
+    if (editingPerson.mode === 'create' && !editingPerson.confirmingCreate) {
+      setEditingPerson({ ...editingPerson, confirmingCreate: true });
+      return;
+    }
+
+    const computedOrd = editingComputedSeniority?.seniorityOrder;
 
     setBusyMessage(
       editingPerson.mode === 'create' ? 'Cadastrando militar...' : 'Atualizando cadastro...'
@@ -364,8 +488,10 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
             warName: editingPerson.warName,
             rank: editingPerson.rank,
             company: editingPerson.company,
+            seniorityOrder: computedOrd,
             scaleMode: editingPerson.scaleMode,
             assignedScheduleIds: editingPerson.assignedScheduleIds,
+            blockedPeriods: editingPerson.blockedPeriods,
           },
           personnel
         );
@@ -373,7 +499,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
         setFeedback({
           type: 'success',
           text: res.created
-            ? `Militar ${formatPersonnelDisplay(res.profile)} cadastrado na base do efetivo.`
+            ? `Militar ${formatPersonnelDisplay(res.profile)} cadastrado na base do efetivo (Antiguidade #${res.profile.seniorityOrder ?? '—'}).`
             : `O militar ${formatPersonnelDisplay(res.profile)} já estava cadastrado (duplicação evitada).`,
         });
       } else if (editingPerson.original) {
@@ -382,13 +508,15 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
           warName: editingPerson.warName,
           rank: editingPerson.rank,
           company: editingPerson.company,
+          seniorityOrder: computedOrd,
           scaleMode: editingPerson.scaleMode,
           assignedScheduleIds: editingPerson.assignedScheduleIds,
+          blockedPeriods: editingPerson.blockedPeriods,
         });
         setEditingPerson(null);
         setFeedback({
           type: 'success',
-          text: 'Cadastro do militar atualizado com sucesso.',
+          text: 'Cadastro, férias e antiguidade do militar atualizados com sucesso.',
         });
       }
     } catch (err) {
@@ -435,8 +563,9 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
         candidates = parsePlainTextLines(text);
       }
 
-      const plan = buildImportMergePlan(candidates, personnel);
-      setImportPlan(plan);
+      setImportDraftRows(prepareImportDraftRows(candidates));
+      setConfirmNamesChecked(false);
+      setConfirmSeniorityChecked(false);
     } catch {
       setFeedback({
         type: 'error',
@@ -456,21 +585,31 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
   const handleAnalyzePasted = () => {
     const candidates = parsePlainTextLines(pasteText);
     setImportFileName('Lista colada');
-    setImportPlan(buildImportMergePlan(candidates, personnel));
+    setImportDraftRows(prepareImportDraftRows(candidates));
+    setConfirmNamesChecked(false);
+    setConfirmSeniorityChecked(false);
   };
+
+  const importPlan = useMemo(() => {
+    if (!importDraftRows) return null;
+    return buildImportMergePlan(importDraftRows, personnel);
+  }, [importDraftRows, personnel]);
 
   const handleConfirmImport = async () => {
     if (!importPlan || importPlan.length === 0) return;
+    if (!confirmNamesChecked || !confirmSeniorityChecked) return;
     setBusyMessage('Importando e conciliando efetivo no banco online...');
     setFeedback(null);
     try {
       const summary = await importPersonnelBatch(adminToken, importPlan);
       setShowImportModal(false);
-      setImportPlan(null);
+      setImportDraftRows(null);
+      setConfirmNamesChecked(false);
+      setConfirmSeniorityChecked(false);
       setPasteText('');
       setFeedback({
         type: 'success',
-        text: `Importação concluída: ${summary.created} novo(s), ${summary.updated} atualizado(s), ${summary.unchanged} já existente(s). Histórico preservado.`,
+        text: `Importação confirmada: ${summary.created} novo(s), ${summary.updated} atualizado(s), ${summary.unchanged} já existente(s). Histórico preservado.`,
       });
     } catch (err) {
       onActionError(err);
@@ -520,7 +659,9 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
           <button
             type="button"
             onClick={() => {
-              setImportPlan(null);
+              setImportDraftRows(null);
+              setConfirmNamesChecked(false);
+              setConfirmSeniorityChecked(false);
               setPasteText('');
               setImportFileName('');
               setShowImportModal(true);
@@ -541,6 +682,12 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                 company: '',
                 scaleMode: 'both',
                 assignedScheduleIds: [],
+                blockedPeriods: [],
+                newVacStart: '',
+                newVacEnd: '',
+                seniorityPlacement: 'bottom',
+                seniorityManual: '',
+                confirmingCreate: false,
               })
             }
             className="btl-btn btl-btn-primary text-xs sm:text-sm"
@@ -654,6 +801,23 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                               })}
                             </div>
                           )}
+                          {(() => {
+                            const vacs = getPersonVacationPeriods(p);
+                            if (vacs.length === 0) return null;
+                            return (
+                              <div className="flex flex-wrap gap-1 pt-0.5">
+                                {vacs.map((v) => (
+                                  <span
+                                    key={`${v.startDate}-${v.endDate}`}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#050606] border border-[#3B4741] text-[10px] font-mono font-semibold text-[#F1F5F3]"
+                                  >
+                                    FÉRIAS · {formatIsoDateBrShort(v.startDate)}–
+                                    {formatIsoDateBrShort(v.endDate)}
+                                  </span>
+                                ))}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </td>
                       <td className="px-4 py-3 text-xs whitespace-nowrap">
@@ -669,7 +833,8 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              const initPos = inferInitialPlacement(p, p.rank, personnel);
                               setEditingPerson({
                                 mode: 'edit',
                                 original: p,
@@ -679,8 +844,14 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                                 company: p.company,
                                 scaleMode: mode,
                                 assignedScheduleIds: [...(p.assignedScheduleIds ?? [])],
-                              })
-                            }
+                                blockedPeriods: [...(p.blockedPeriods ?? [])],
+                                newVacStart: '',
+                                newVacEnd: '',
+                                seniorityPlacement: initPos.placement,
+                                seniorityManual: initPos.manualValue,
+                                confirmingCreate: false,
+                              });
+                            }}
                             className="btl-btn btl-btn-secondary min-h-[34px] px-2.5 py-1 text-xs"
                           >
                             <Pencil className="w-3.5 h-3.5 text-[#DFBE78]" />
@@ -762,7 +933,11 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
             >
               <div className="px-6 py-4 bg-[#161D1A] border-b border-[#1F2924] flex items-center justify-between shrink-0">
                 <h3 className="font-display text-base font-semibold text-[#F1F5F3]">
-                  {editingPerson.mode === 'create' ? 'Cadastrar Militar' : 'Editar Militar'}
+                  {editingPerson.mode === 'create'
+                    ? editingPerson.confirmingCreate
+                      ? 'Confirmar Cadastro de Militar'
+                      : 'Cadastrar Militar'
+                    : 'Editar Militar'}
                 </h3>
                 <button
                   type="button"
@@ -773,180 +948,448 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                 </button>
               </div>
 
-              <div className="p-6 space-y-4 overflow-y-auto schedule-scroll flex-1">
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                    <span>Graduação</span>
-                    <input
-                      list="military-ranks-list"
-                      type="text"
-                      maxLength={BLUEPRINT_LIMITS.MAX_RANK_LEN}
-                      value={editingPerson.rank}
-                      onChange={(e) =>
-                        setEditingPerson({ ...editingPerson, rank: e.target.value })
-                      }
-                      placeholder="Ex: 3º Sgt"
-                      className="btl-input px-3 py-2 font-normal"
-                    />
-                    <datalist id="military-ranks-list">
-                      {MILITARY_RANKS.map((r) => (
-                        <option key={r} value={r} />
-                      ))}
-                    </datalist>
-                  </label>
-
-                  <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                    <span>Companhia</span>
-                    <input
-                      type="text"
-                      maxLength={BLUEPRINT_LIMITS.MAX_COMPANY_LEN}
-                      value={editingPerson.company}
-                      onChange={(e) =>
-                        setEditingPerson({ ...editingPerson, company: e.target.value })
-                      }
-                      placeholder="Ex: 1ª Cia"
-                      className="btl-input px-3 py-2 font-normal"
-                    />
-                  </label>
-                </div>
-
-                <label className="block space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                  <span>Nome completo</span>
-                  <input
-                    type="text"
-                    required
-                    minLength={2}
-                    maxLength={BLUEPRINT_LIMITS.MAX_NAME_LEN}
-                    value={editingPerson.fullName}
-                    onChange={(e) =>
-                      setEditingPerson({ ...editingPerson, fullName: e.target.value })
-                    }
-                    placeholder="Ex: Paulo Silva"
-                    className="btl-input px-3 py-2 font-normal"
-                  />
-                </label>
-
-                <label className="block space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                  <span>Nome de guerra</span>
-                  <input
-                    type="text"
-                    required
-                    minLength={2}
-                    maxLength={BLUEPRINT_LIMITS.MAX_WAR_NAME_LEN}
-                    value={editingPerson.warName}
-                    onChange={(e) =>
-                      setEditingPerson({ ...editingPerson, warName: e.target.value })
-                    }
-                    placeholder="Ex: PAULO SILVA"
-                    className="btl-input px-3 py-2 font-normal uppercase"
-                  />
-                </label>
-
-                <label className="block space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                  <span>Concorrência de Escala</span>
-                  <select
-                    value={editingPerson.scaleMode}
-                    onChange={(e) =>
-                      setEditingPerson({
-                        ...editingPerson,
-                        scaleMode: e.target.value as PersonnelScaleMode,
-                      })
-                    }
-                    className="btl-select px-3 py-2 font-normal"
-                  >
-                    <option value="both">Preta e Vermelha</option>
-                    <option value="black_only">Somente Preta (não pega Vermelha)</option>
-                    <option value="red_only">Somente Vermelha (não pega Preta)</option>
-                    <option value="none">Não concorre (nem Preta nem Vermelha)</option>
-                  </select>
-                </label>
-
-                {/* Schedule Membership Reassignment */}
-                <div className="space-y-2 pt-2 border-t border-[#1F2924]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#C8D4CD]">
-                      Escala(s) a que pertence
+              {editingPerson.mode === 'create' && editingPerson.confirmingCreate ? (
+                <div className="p-6 space-y-4 overflow-y-auto schedule-scroll flex-1">
+                  <div className="flex items-start gap-2.5 rounded-lg bg-[#1C1810] border border-[#63512C] p-3.5 text-xs text-[#DFBE78] leading-relaxed">
+                    <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      Confira se o <strong className="text-[#F1F5F3]">nome completo</strong>, o{' '}
+                      <strong className="text-[#F1F5F3]">nome de guerra</strong> e a{' '}
+                      <strong className="text-[#F1F5F3]">antiguidade</strong> estão corretos antes de
+                      confirmar o cadastro.
                     </span>
-                    {editingPerson.assignedScheduleIds.length > 0 && (
+                  </div>
+
+                  <dl className="rounded-xl bg-[#0D1210] border border-[#1F2924] divide-y divide-[#1C2521] text-xs">
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <dt className="text-[#A4B3AB]">Graduação</dt>
+                      <dd className="font-mono font-semibold text-[#DFBE78]">
+                        {normalizeRankLabel(editingPerson.rank) || '—'}
+                      </dd>
+                    </div>
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <dt className="text-[#A4B3AB]">Nome Completo</dt>
+                      <dd className="font-semibold text-[#F1F5F3] text-right">
+                        {editingPerson.fullName.trim()}
+                      </dd>
+                    </div>
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <dt className="text-[#A4B3AB]">Nome de Guerra</dt>
+                      <dd className="font-semibold text-[#8CC4A7] uppercase text-right">
+                        {editingPerson.warName.trim().toUpperCase()}
+                      </dd>
+                    </div>
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <dt className="text-[#A4B3AB]">Antiguidade</dt>
+                      <dd className="text-right space-y-0.5">
+                        <div className="font-mono font-semibold text-[#DFBE78]">
+                          #{editingComputedSeniority?.seniorityOrder ?? '—'}
+                        </div>
+                        {editingComputedSeniority?.summaryText && (
+                          <div className="text-[11px] text-[#A4B3AB]">
+                            {editingComputedSeniority.summaryText}
+                          </div>
+                        )}
+                      </dd>
+                    </div>
+                    {editingPerson.company.trim() && (
+                      <div className="px-4 py-3 flex items-center justify-between gap-4">
+                        <dt className="text-[#A4B3AB]">Companhia</dt>
+                        <dd className="font-medium text-[#C8D4CD]">
+                          {editingPerson.company.trim()}
+                        </dd>
+                      </div>
+                    )}
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <dt className="text-[#A4B3AB]">Concorrência</dt>
+                      <dd className="font-medium text-[#C8D4CD]">
+                        {SCALE_MODE_LABELS[editingPerson.scaleMode]}
+                      </dd>
+                    </div>
+                    {editingPerson.blockedPeriods.filter(isVacationPeriod).length > 0 && (
+                      <div className="px-4 py-3 flex items-start justify-between gap-4">
+                        <dt className="text-[#A4B3AB]">Férias</dt>
+                        <dd className="flex flex-wrap justify-end gap-1">
+                          {editingPerson.blockedPeriods
+                            .filter(isVacationPeriod)
+                            .map((v) => (
+                              <span
+                                key={`${v.startDate}-${v.endDate}`}
+                                className="px-2 py-0.5 rounded bg-[#050606] border border-[#3B4741] font-mono text-[11px] text-[#F1F5F3]"
+                              >
+                                {formatIsoDateBrShort(v.startDate)} a{' '}
+                                {formatIsoDateBrShort(v.endDate)}
+                              </span>
+                            ))}
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                </div>
+              ) : (
+                <div className="p-6 space-y-4 overflow-y-auto schedule-scroll flex-1">
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
+                      <span>Graduação</span>
+                      <input
+                        list="military-ranks-list"
+                        type="text"
+                        maxLength={BLUEPRINT_LIMITS.MAX_RANK_LEN}
+                        value={editingPerson.rank}
+                        onChange={(e) =>
+                          setEditingPerson({
+                            ...editingPerson,
+                            rank: e.target.value,
+                            seniorityPlacement:
+                              editingPerson.mode === 'create'
+                                ? 'bottom'
+                                : editingPerson.seniorityPlacement,
+                          })
+                        }
+                        placeholder="Ex: 3º Sgt"
+                        className="btl-input px-3 py-2 font-normal"
+                      />
+                      <datalist id="military-ranks-list">
+                        {MILITARY_RANKS.map((r) => (
+                          <option key={r} value={r} />
+                        ))}
+                      </datalist>
+                    </label>
+
+                    <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
+                      <span>Companhia</span>
+                      <input
+                        type="text"
+                        maxLength={BLUEPRINT_LIMITS.MAX_COMPANY_LEN}
+                        value={editingPerson.company}
+                        onChange={(e) =>
+                          setEditingPerson({ ...editingPerson, company: e.target.value })
+                        }
+                        placeholder="Ex: 1ª Cia"
+                        className="btl-input px-3 py-2 font-normal"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block space-y-1 text-xs font-semibold text-[#C8D4CD]">
+                    <span>Nome completo</span>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={BLUEPRINT_LIMITS.MAX_NAME_LEN}
+                      value={editingPerson.fullName}
+                      onChange={(e) =>
+                        setEditingPerson({ ...editingPerson, fullName: e.target.value })
+                      }
+                      placeholder="Ex: Paulo Silva"
+                      className="btl-input px-3 py-2 font-normal"
+                    />
+                  </label>
+
+                  <label className="block space-y-1 text-xs font-semibold text-[#C8D4CD]">
+                    <span>Nome de guerra</span>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={BLUEPRINT_LIMITS.MAX_WAR_NAME_LEN}
+                      value={editingPerson.warName}
+                      onChange={(e) =>
+                        setEditingPerson({ ...editingPerson, warName: e.target.value })
+                      }
+                      placeholder="Ex: PAULO SILVA"
+                      className="btl-input px-3 py-2 font-normal uppercase"
+                    />
+                  </label>
+
+                  {/* Seniority / Antiguidade Selector */}
+                  <SenioritySelector
+                    rank={editingPerson.rank}
+                    personnel={personnel}
+                    excludePersonId={editingPerson.original?.id}
+                    placement={editingPerson.seniorityPlacement}
+                    manualValue={editingPerson.seniorityManual}
+                    onChangePlacement={(placement) =>
+                      setEditingPerson({ ...editingPerson, seniorityPlacement: placement })
+                    }
+                    onChangeManualValue={(val) =>
+                      setEditingPerson({ ...editingPerson, seniorityManual: val })
+                    }
+                  />
+
+                  <label className="block space-y-1 text-xs font-semibold text-[#C8D4CD]">
+                    <span>Concorrência de Escala</span>
+                    <select
+                      value={editingPerson.scaleMode}
+                      onChange={(e) =>
+                        setEditingPerson({
+                          ...editingPerson,
+                          scaleMode: e.target.value as PersonnelScaleMode,
+                        })
+                      }
+                      className="btl-select px-3 py-2 font-normal"
+                    >
+                      <option value="both">Preta e Vermelha</option>
+                      <option value="black_only">Somente Preta (não pega Vermelha)</option>
+                      <option value="red_only">Somente Vermelha (não pega Preta)</option>
+                      <option value="none">Não concorre (nem Preta nem Vermelha)</option>
+                    </select>
+                  </label>
+
+                  {/* Férias (Período em Preto) Editor */}
+                  <div className="space-y-2.5 pt-2 border-t border-[#1F2924]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#F1F5F3]">
+                        <span className="inline-block w-3 h-3 rounded bg-[#050606] border border-[#3B4741]" />
+                        <Umbrella className="w-3.5 h-3.5 text-[#DFBE78]" />
+                        <span>Férias (Período em Preto)</span>
+                      </span>
+                      {editingPerson.blockedPeriods.filter(isVacationPeriod).length > 0 && (
+                        <span className="font-mono text-[10px] text-[#A4B3AB]">
+                          {editingPerson.blockedPeriods.filter(isVacationPeriod).length} período(s)
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#A4B3AB] leading-relaxed">
+                      Informe de quando até quando o militar estará de férias. Os dias serão
+                      pintados em preto no site e na planilha vinculada, bloqueando o militar na
+                      escala durante o período.
+                    </p>
+
+                    {editingPerson.blockedPeriods.filter(isVacationPeriod).length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {editingPerson.blockedPeriods
+                          .filter(isVacationPeriod)
+                          .map((vac) => (
+                            <span
+                              key={`${vac.startDate}-${vac.endDate}`}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#050606] border border-[#3B4741] text-[11px] font-mono text-[#F1F5F3]"
+                            >
+                              <span>
+                                {formatIsoDateBrShort(vac.startDate)} a{' '}
+                                {formatIsoDateBrShort(vac.endDate)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingPerson({
+                                    ...editingPerson,
+                                    blockedPeriods: editingPerson.blockedPeriods.filter(
+                                      (b) =>
+                                        !(
+                                          b.startDate === vac.startDate &&
+                                          b.endDate === vac.endDate &&
+                                          (b.reason ?? '') === (vac.reason ?? '')
+                                        )
+                                    ),
+                                  })
+                                }
+                                aria-label={`Remover férias de ${vac.startDate} a ${vac.endDate}`}
+                                className="text-[#A4B3AB] hover:text-[#FCA5A5] cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </span>
+                          ))}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                      <label className="sm:col-span-4 space-y-1 text-[11px] text-[#A4B3AB]">
+                        <span>De</span>
+                        <input
+                          type="date"
+                          value={editingPerson.newVacStart}
+                          onChange={(e) =>
+                            setEditingPerson({
+                              ...editingPerson,
+                              newVacStart: e.target.value,
+                              vacError: '',
+                            })
+                          }
+                          className="btl-input min-h-[36px] px-2.5 py-1 text-xs font-mono"
+                        />
+                      </label>
+                      <label className="sm:col-span-4 space-y-1 text-[11px] text-[#A4B3AB]">
+                        <span>Até</span>
+                        <input
+                          type="date"
+                          value={editingPerson.newVacEnd}
+                          onChange={(e) =>
+                            setEditingPerson({
+                              ...editingPerson,
+                              newVacEnd: e.target.value,
+                              vacError: '',
+                            })
+                          }
+                          className="btl-input min-h-[36px] px-2.5 py-1 text-xs font-mono"
+                        />
+                      </label>
                       <button
                         type="button"
-                        onClick={() =>
-                          setEditingPerson({ ...editingPerson, assignedScheduleIds: [] })
-                        }
-                        className="text-[11px] text-[#DFBE78] hover:underline cursor-pointer"
+                        disabled={!editingPerson.newVacStart || !editingPerson.newVacEnd}
+                        onClick={() => {
+                          const start = editingPerson.newVacStart.trim();
+                          const end = editingPerson.newVacEnd.trim();
+                          if (end < start) {
+                            setEditingPerson({
+                              ...editingPerson,
+                              vacError: 'A data final deve ser igual ou posterior à data inicial.',
+                            });
+                            return;
+                          }
+                          const exists = editingPerson.blockedPeriods.some(
+                            (b) => isVacationPeriod(b) && b.startDate === start && b.endDate === end
+                          );
+                          if (exists) {
+                            setEditingPerson({
+                              ...editingPerson,
+                              vacError: 'Este período de férias já está adicionado.',
+                            });
+                            return;
+                          }
+                          setEditingPerson({
+                            ...editingPerson,
+                            blockedPeriods: [
+                              ...editingPerson.blockedPeriods,
+                              {
+                                id: `vac_${start}_${end}`,
+                                startDate: start,
+                                endDate: end,
+                                scope: 'all',
+                                reason: 'Férias',
+                                type: 'vacation',
+                              },
+                            ],
+                            newVacStart: '',
+                            newVacEnd: '',
+                            vacError: '',
+                          });
+                        }}
+                        className="sm:col-span-4 btl-btn btl-btn-secondary min-h-[36px] px-2.5 py-1 text-xs disabled:opacity-50"
                       >
-                        Voltar ao automático
+                        <Plus className="w-3.5 h-3.5 text-[#DFBE78]" />
+                        <span>Adicionar férias</span>
                       </button>
+                    </div>
+
+                    {editingPerson.vacError && (
+                      <div className="text-[11px] text-[#FCA5A5]">{editingPerson.vacError}</div>
                     )}
                   </div>
-                  <p className="text-[11px] text-[#A4B3AB] leading-relaxed">
-                    {editingPerson.assignedScheduleIds.length === 0
-                      ? 'Automático pela graduação. Marque uma ou mais escalas abaixo para transferir este militar (ex: mover um 3º Sgt para Adjunto).'
-                      : 'Este militar aparecerá exclusivamente nas escalas marcadas abaixo, deixando a escala padrão da graduação.'}
-                  </p>
-                  <div className="max-h-44 overflow-y-auto schedule-scroll rounded-lg border border-[#1F2924] bg-[#0D1210] divide-y divide-[#1C2521]">
-                    {schedules.map((sch) => {
-                      const checked = editingPerson.assignedScheduleIds.includes(sch.id);
-                      return (
-                        <label
-                          key={sch.id}
-                          className={`px-3 py-2 flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
-                            checked
-                              ? 'bg-[#13281E] text-[#F1F5F3]'
-                              : 'text-[#C8D4CD] hover:bg-[#161D1A]'
-                          }`}
+
+                  {/* Schedule Membership Reassignment */}
+                  <div className="space-y-2 pt-2 border-t border-[#1F2924]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#C8D4CD]">
+                        Escala(s) a que pertence
+                      </span>
+                      {editingPerson.assignedScheduleIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingPerson({ ...editingPerson, assignedScheduleIds: [] })
+                          }
+                          className="text-[11px] text-[#DFBE78] hover:underline cursor-pointer"
                         >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={(e) => {
-                                const nextIds = e.target.checked
-                                  ? [...editingPerson.assignedScheduleIds, sch.id]
-                                  : editingPerson.assignedScheduleIds.filter((id) => id !== sch.id);
-                                setEditingPerson({
-                                  ...editingPerson,
-                                  assignedScheduleIds: nextIds,
-                                });
-                              }}
-                              className="rounded border-[#374840] accent-[#C8A45D] shrink-0"
-                            />
-                            <span className="truncate font-medium">{sch.name}</span>
-                          </div>
-                          {sch.shortCode && (
-                            <span className="font-mono text-[10px] text-[#6E7E76] shrink-0">
-                              {sch.shortCode}
-                            </span>
-                          )}
-                        </label>
-                      );
-                    })}
+                          Voltar ao automático
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#A4B3AB] leading-relaxed">
+                      {editingPerson.assignedScheduleIds.length === 0
+                        ? 'Automático pela graduação. Marque uma ou mais escalas abaixo para transferir este militar (ex: mover um 3º Sgt para Adjunto).'
+                        : 'Este militar aparecerá exclusivamente nas escalas marcadas abaixo, deixando a escala padrão da graduação.'}
+                    </p>
+                    <div className="max-h-44 overflow-y-auto schedule-scroll rounded-lg border border-[#1F2924] bg-[#0D1210] divide-y divide-[#1C2521]">
+                      {schedules.map((sch) => {
+                        const checked = editingPerson.assignedScheduleIds.includes(sch.id);
+                        return (
+                          <label
+                            key={sch.id}
+                            className={`px-3 py-2 flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
+                              checked
+                                ? 'bg-[#13281E] text-[#F1F5F3]'
+                                : 'text-[#C8D4CD] hover:bg-[#161D1A]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  const nextIds = e.target.checked
+                                    ? [...editingPerson.assignedScheduleIds, sch.id]
+                                    : editingPerson.assignedScheduleIds.filter((id) => id !== sch.id);
+                                  setEditingPerson({
+                                    ...editingPerson,
+                                    assignedScheduleIds: nextIds,
+                                  });
+                                }}
+                                className="rounded border-[#374840] accent-[#C8A45D] shrink-0"
+                              />
+                              <span className="truncate font-medium">{sch.name}</span>
+                            </div>
+                            {sch.shortCode && (
+                              <span className="font-mono text-[10px] text-[#6E7E76] shrink-0">
+                                {sch.shortCode}
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
-              </div>
+              )}
 
               <div className="px-6 py-4 bg-[#0D1210] border-t border-[#1F2924] flex justify-end gap-2.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setEditingPerson(null)}
-                  className="btl-btn btl-btn-secondary text-sm"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={Boolean(busyMessage)}
-                  className="btl-btn btl-btn-primary text-sm px-5"
-                >
-                  Salvar
-                </button>
+                {editingPerson.mode === 'create' && editingPerson.confirmingCreate ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditingPerson({ ...editingPerson, confirmingCreate: false })
+                      }
+                      className="btl-btn btl-btn-secondary text-sm"
+                    >
+                      Voltar e corrigir
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={Boolean(busyMessage)}
+                      className="btl-btn btl-btn-primary text-sm px-5"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>Sim, confirmar cadastro</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setEditingPerson(null)}
+                      className="btl-btn btl-btn-secondary text-sm"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={Boolean(busyMessage)}
+                      className="btl-btn btl-btn-primary text-sm px-5"
+                    >
+                      {editingPerson.mode === 'create' ? 'Revisar e confirmar' : 'Salvar alterações'}
+                    </button>
+                  </>
+                )}
               </div>
             </motion.form>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Bulk Import & Conciliation Modal (Excel / CSV / Text) */}
+      {/* Bulk Import & Conciliation Modal (Excel / CSV / Text) with Mandatory Name, War Name & Seniority Review */}
       <AnimatePresence>
         {showImportModal && (
           <motion.div
@@ -983,13 +1426,17 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.98, y: 4 }}
               transition={SPRING_MODAL}
-              className="w-full max-w-2xl btl-modal overflow-hidden max-h-[88vh] flex flex-col"
+              className={`w-full btl-modal overflow-hidden max-h-[90vh] flex flex-col ${
+                importDraftRows ? 'max-w-5xl' : 'max-w-2xl'
+              }`}
             >
-              <div className="px-6 py-4 bg-[#161D1A] border-b border-[#1F2924] flex items-center justify-between">
+              <div className="px-6 py-4 bg-[#161D1A] border-b border-[#1F2924] flex items-center justify-between shrink-0">
                 <div className="flex items-center gap-2.5">
                   <FileSpreadsheet className="w-4 h-4 text-[#DFBE78]" />
                   <h3 className="font-display text-base font-semibold text-[#F1F5F3]">
-                    Importar Relação do Efetivo
+                    {importDraftRows
+                      ? 'Conferir Nomes, Nome de Guerra e Antiguidade'
+                      : 'Importar Relação do Efetivo'}
                   </h3>
                 </div>
                 <button
@@ -1001,8 +1448,8 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                 </button>
               </div>
 
-              <div className="p-6 overflow-y-auto flex-1 space-y-5">
-                {!importPlan ? (
+              <div className="p-6 overflow-y-auto schedule-scroll flex-1 space-y-4">
+                {!importDraftRows || !importPlan ? (
                   <>
                     <div className="space-y-2.5">
                       <input
@@ -1028,7 +1475,7 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                             : 'Clique ou arraste arquivo Excel (.xlsx / .xls) ou CSV'}
                         </span>
                         <span className="text-xs text-[#A4B3AB]">
-                          Colunas reconhecidas: Graduação, Nome Completo, Nome de Guerra, Companhia
+                          Colunas reconhecidas: Ord/Antiguidade, Graduação, Nome Completo, Nome de Guerra, Companhia
                         </span>
                       </button>
                     </div>
@@ -1058,62 +1505,244 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                   </>
                 ) : (
                   <div className="space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-[#F1F5F3]">
-                        Origem: {importFileName}
-                      </span>
-                      <div className="flex items-center gap-3 font-mono tabular-nums">
-                        <span className="text-[#8CC4A7]">{importCounts.create} novos</span>
-                        <span className="text-[#DFBE78]">{importCounts.update} atualizações</span>
-                        <span className="text-[#A4B3AB]">{importCounts.unchanged} iguais</span>
+                    <div className="rounded-xl bg-[#1C1810] border border-[#63512C] p-3.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-[#DFBE78] inline-flex items-center gap-1.5">
+                          <ShieldAlert className="w-4 h-4 shrink-0" />
+                          <span>
+                            Conferência obrigatória — Origem: {importFileName}
+                          </span>
+                        </span>
+                        <div className="flex items-center gap-3 font-mono tabular-nums">
+                          <span className="text-[#8CC4A7]">{importCounts.create} novos</span>
+                          <span className="text-[#DFBE78]">{importCounts.update} atualizações</span>
+                          <span className="text-[#A4B3AB]">{importCounts.unchanged} iguais</span>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-[#C8D4CD] leading-relaxed">
+                        Verifique se o <strong className="text-[#F1F5F3]">Nome Completo</strong>, o{' '}
+                        <strong className="text-[#F1F5F3]">Nome de Guerra</strong> e a{' '}
+                        <strong className="text-[#DFBE78]">Antiguidade (#)</strong> de cada militar estão corretos. Você pode corrigir qualquer campo diretamente na tabela abaixo antes de importar.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <span className="text-[11px] text-[#A4B3AB] inline-flex items-center gap-1">
+                          <ArrowDownUp className="w-3 h-3 text-[#DFBE78]" />
+                          Definir antiguidade em lote:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => applyBulkSeniorityToImport('doc_order')}
+                          className="px-2.5 py-1 rounded-md bg-[#161D1A] border border-[#28352F] hover:border-[#C8A45D] text-[11px] text-[#F1F5F3] transition-colors cursor-pointer"
+                        >
+                          Seguir ordem do documento (1, 2, 3...)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyBulkSeniorityToImport('rank_end')}
+                          className="px-2.5 py-1 rounded-md bg-[#161D1A] border border-[#28352F] hover:border-[#C8A45D] text-[11px] text-[#F1F5F3] transition-colors cursor-pointer"
+                        >
+                          Colocar no final de cada graduação
+                        </button>
                       </div>
                     </div>
 
-                    <div className="max-h-72 overflow-y-auto schedule-scroll rounded-xl border border-[#1F2924] divide-y divide-[#1C2521] bg-[#0D1210]">
-                      {importPlan.map((item, idx) => (
-                        <div
-                          key={`${item.candidate.warName}-${idx}`}
-                          className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <div className="font-semibold text-[#F1F5F3] truncate">
-                              {item.candidate.rank ? `${item.candidate.rank} ` : ''}
-                              {item.candidate.warName}
-                              {item.candidate.company ? ` · ${item.candidate.company}` : ''}
-                            </div>
-                            {item.changesSummary && (
-                              <div className="text-[11px] text-[#DFBE78] truncate">
-                                {item.changesSummary}
-                              </div>
-                            )}
-                          </div>
-                          <span
-                            className={`font-mono text-[11px] font-semibold shrink-0 ${
-                              item.action === 'create'
-                                ? 'text-[#8CC4A7]'
-                                : item.action === 'update'
-                                ? 'text-[#DFBE78]'
-                                : 'text-[#6E7E76]'
-                            }`}
-                          >
-                            {item.action === 'create'
-                              ? 'Novo'
-                              : item.action === 'update'
-                              ? 'Atualizar'
-                              : 'Existente'}
-                          </span>
-                        </div>
-                      ))}
+                    <div className="max-h-[42vh] overflow-auto schedule-scroll rounded-xl border border-[#1F2924] bg-[#0D1210]">
+                      <table className="w-full border-collapse text-left text-xs">
+                        <thead className="sticky top-0 z-10 bg-[#161D1A] border-b border-[#28352F] text-[#C8D4CD]">
+                          <tr>
+                            <th className="px-2.5 py-2 font-semibold w-24">Ant. (#)</th>
+                            <th className="px-2.5 py-2 font-semibold w-28">Grad.</th>
+                            <th className="px-2.5 py-2 font-semibold min-w-[200px]">Nome Completo</th>
+                            <th className="px-2.5 py-2 font-semibold min-w-[150px]">Nome de Guerra</th>
+                            <th className="px-2.5 py-2 font-semibold w-24">Cia</th>
+                            <th className="px-2.5 py-2 font-semibold w-24">Ação</th>
+                            <th className="px-2 py-2 w-9" aria-label="Remover" />
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#1C2521]">
+                          {importDraftRows.map((row, idx) => {
+                            const matchedPlan = importPlan[idx];
+                            const action = matchedPlan?.action ?? 'create';
+                            return (
+                              <tr key={idx} className="hover:bg-[#141B18]">
+                                <td className="px-2 py-1.5">
+                                  <input
+                                    type="number"
+                                    step="any"
+                                    min="0.001"
+                                    max="99999"
+                                    value={row.seniorityOrder ?? ''}
+                                    onChange={(e) => {
+                                      const val = Number(e.target.value);
+                                      setImportDraftRows((prev) =>
+                                        prev
+                                          ? prev.map((r, i) =>
+                                              i === idx
+                                                ? {
+                                                    ...r,
+                                                    seniorityOrder:
+                                                      Number.isFinite(val) && val > 0 ? val : undefined,
+                                                  }
+                                                : r
+                                            )
+                                          : prev
+                                      );
+                                    }}
+                                    aria-label={`Antiguidade linha ${idx + 1}`}
+                                    className="btl-input px-2 py-1 text-xs font-mono w-20"
+                                  />
+                                </td>
+                                <td className="px-2 py-1.5">
+                                  <input
+                                    type="text"
+                                    list="military-ranks-list"
+                                    value={row.rank}
+                                    onChange={(e) =>
+                                      setImportDraftRows((prev) =>
+                                        prev
+                                          ? prev.map((r, i) =>
+                                              i === idx ? { ...r, rank: e.target.value } : r
+                                            )
+                                          : prev
+                                      )
+                                    }
+                                    aria-label={`Graduação linha ${idx + 1}`}
+                                    className="btl-input px-2 py-1 text-xs w-24"
+                                  />
+                                </td>
+                                <td className="px-2 py-1.5">
+                                  <input
+                                    type="text"
+                                    value={row.fullName}
+                                    onChange={(e) =>
+                                      setImportDraftRows((prev) =>
+                                        prev
+                                          ? prev.map((r, i) =>
+                                              i === idx ? { ...r, fullName: e.target.value } : r
+                                            )
+                                          : prev
+                                      )
+                                    }
+                                    aria-label={`Nome completo linha ${idx + 1}`}
+                                    className="btl-input px-2 py-1 text-xs w-full"
+                                  />
+                                </td>
+                                <td className="px-2 py-1.5">
+                                  <input
+                                    type="text"
+                                    value={row.warName}
+                                    onChange={(e) =>
+                                      setImportDraftRows((prev) =>
+                                        prev
+                                          ? prev.map((r, i) =>
+                                              i === idx
+                                                ? { ...r, warName: e.target.value.toUpperCase() }
+                                                : r
+                                            )
+                                          : prev
+                                      )
+                                    }
+                                    aria-label={`Nome de guerra linha ${idx + 1}`}
+                                    className="btl-input px-2 py-1 text-xs uppercase font-semibold w-full"
+                                  />
+                                </td>
+                                <td className="px-2 py-1.5">
+                                  <input
+                                    type="text"
+                                    value={row.company}
+                                    onChange={(e) =>
+                                      setImportDraftRows((prev) =>
+                                        prev
+                                          ? prev.map((r, i) =>
+                                              i === idx ? { ...r, company: e.target.value } : r
+                                            )
+                                          : prev
+                                      )
+                                    }
+                                    aria-label={`Companhia linha ${idx + 1}`}
+                                    className="btl-input px-2 py-1 text-xs w-20"
+                                  />
+                                </td>
+                                <td className="px-2.5 py-1.5 whitespace-nowrap">
+                                  <span
+                                    className={`font-mono text-[11px] font-semibold ${
+                                      action === 'create'
+                                        ? 'text-[#8CC4A7]'
+                                        : action === 'update'
+                                        ? 'text-[#DFBE78]'
+                                        : 'text-[#6E7E76]'
+                                    }`}
+                                  >
+                                    {action === 'create'
+                                      ? 'Novo'
+                                      : action === 'update'
+                                      ? 'Atualizar'
+                                      : 'Existente'}
+                                  </span>
+                                </td>
+                                <td className="px-2 py-1.5 text-center">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setImportDraftRows((prev) =>
+                                        prev ? prev.filter((_, i) => i !== idx) : prev
+                                      )
+                                    }
+                                    title="Remover desta importação"
+                                    className="p-1 text-[#6E7E76] hover:text-[#FCA5A5] cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Mandatory confirmation questions */}
+                    <div className="rounded-xl bg-[#111614] border border-[#28352F] p-4 space-y-2.5">
+                      <div className="text-xs font-semibold text-[#F1F5F3]">
+                        Confirmação obrigatória antes de salvar:
+                      </div>
+                      <label className="flex items-start gap-2.5 text-xs text-[#C8D4CD] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={confirmNamesChecked}
+                          onChange={(e) => setConfirmNamesChecked(e.target.checked)}
+                          className="mt-0.5 rounded border-[#374840] accent-[#C8A45D]"
+                        />
+                        <span>
+                          Confirmo que os <strong className="text-[#F1F5F3]">nomes completos</strong> e os{' '}
+                          <strong className="text-[#F1F5F3]">nomes de guerra</strong> dos militares acima estão corretos.
+                        </span>
+                      </label>
+                      <label className="flex items-start gap-2.5 text-xs text-[#C8D4CD] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={confirmSeniorityChecked}
+                          onChange={(e) => setConfirmSeniorityChecked(e.target.checked)}
+                          className="mt-0.5 rounded border-[#374840] accent-[#C8A45D]"
+                        />
+                        <span>
+                          Confirmo que a <strong className="text-[#DFBE78]">antiguidade (#)</strong> definida para cada militar está correta.
+                        </span>
+                      </label>
                     </div>
                   </div>
                 )}
               </div>
 
-              <div className="px-6 py-4 bg-[#0D1210] border-t border-[#1F2924] flex items-center justify-between gap-2.5">
-                {importPlan ? (
+              <div className="px-6 py-4 bg-[#0D1210] border-t border-[#1F2924] flex items-center justify-between gap-2.5 shrink-0">
+                {importDraftRows ? (
                   <button
                     type="button"
-                    onClick={() => setImportPlan(null)}
+                    onClick={() => {
+                      setImportDraftRows(null);
+                      setConfirmNamesChecked(false);
+                      setConfirmSeniorityChecked(false);
+                    }}
                     className="btl-btn btl-btn-secondary text-sm"
                   >
                     Voltar
@@ -1129,17 +1758,22 @@ export const AdminPersonnelTab: React.FC<AdminPersonnelTabProps> = ({
                   >
                     Fechar
                   </button>
-                  {importPlan && (
+                  {importDraftRows && importPlan && (
                     <button
                       type="button"
                       disabled={
                         Boolean(busyMessage) ||
+                        !confirmNamesChecked ||
+                        !confirmSeniorityChecked ||
                         importCounts.create + importCounts.update === 0
                       }
                       onClick={() => void handleConfirmImport()}
                       className="btl-btn btl-btn-primary text-sm px-5"
                     >
-                      Confirmar importação ({importCounts.create + importCounts.update})
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>
+                        Confirmar e importar ({importCounts.create + importCounts.update})
+                      </span>
                     </button>
                   )}
                 </div>

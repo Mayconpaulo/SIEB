@@ -7,9 +7,12 @@ import {
   ChevronRight,
   LayoutGrid,
   Pencil,
+  Plus,
   Save,
   Search,
   Table2,
+  Trash2,
+  Umbrella,
   User,
   X,
 } from 'lucide-react';
@@ -17,9 +20,12 @@ import { formatFullDatePt, formatShortDatePt } from '../data/initialSchedules';
 import { getRestoredSlice, registerSnapshotProvider } from '../lib/autoUpdate';
 import {
   buildDynamicMatrix,
+  formatIsoDateBrShort,
   formatPersonnelDisplay,
   getEffectiveScaleMode,
   getMonthDateRange,
+  getPersonVacationPeriods,
+  isVacationPeriod,
   matchesMatrixSheet,
   MATRIX_RANK_SHEETS,
   type MatrixSheetId,
@@ -30,6 +36,7 @@ import {
   SCALE_MODE_LABELS,
   type ActiveEventCode,
   type ActivityCode,
+  type BlockedPeriod,
   type CalendarDayOverride,
   type MatrixCellData,
   type MatrixPersonnelRow,
@@ -56,6 +63,10 @@ interface DynamicMatrixViewProps {
   onSavePersonScaleMode?: (
     person: PersonnelProfile,
     scaleMode: PersonnelScaleMode
+  ) => Promise<void>;
+  onSavePersonBlockedPeriods?: (
+    person: PersonnelProfile,
+    blockedPeriods: BlockedPeriod[]
   ) => Promise<void>;
 }
 
@@ -89,6 +100,8 @@ function getCellBadgeStyle(code: ActivityCode): string {
       return 'bg-[#1C1810] text-[#DFBE78] border-[#63512C]';
     case 'R':
       return 'bg-[#102431] text-[#7DD3FC] border-[#275776]';
+    case 'F':
+      return 'bg-[#050606] text-[#F1F5F3] border-[#3B4741]';
     case 'X':
       return `${BLOCKED_CELL_CLASS} text-[#CBD5E1] border-[#47525E]`;
     default:
@@ -134,6 +147,7 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
   compactModal = false,
   onSaveDayScale,
   onSavePersonScaleMode,
+  onSavePersonBlockedPeriods,
 }) => {
   const initialDate = useMemo(() => {
     const [y, m] = todayIso.split('-').map(Number);
@@ -279,6 +293,10 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
   } | null>(restoredMatrix?.editingDay ?? null);
   const [savingDay, setSavingDay] = useState(false);
   const [savingScaleMode, setSavingScaleMode] = useState(false);
+  const [savingVacation, setSavingVacation] = useState(false);
+  const [newVacStart, setNewVacStart] = useState('');
+  const [newVacEnd, setNewVacEnd] = useState('');
+  const [vacFormError, setVacFormError] = useState('');
 
   const matrixSnapshotRef = useRef({
     activeSheet,
@@ -426,7 +444,84 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
     }
   };
 
+  const handleAddVacationPeriod = async (person: PersonnelProfile) => {
+    if (!onSavePersonBlockedPeriods || savingVacation) return;
+    setVacFormError('');
+    const start = newVacStart.trim();
+    const end = newVacEnd.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+      setVacFormError('Informe a data de início e a data de término das férias.');
+      return;
+    }
+    if (end < start) {
+      setVacFormError('A data final deve ser igual ou posterior à data inicial.');
+      return;
+    }
+    const existing = person.blockedPeriods ?? [];
+    const duplicate = existing.some(
+      (b) => isVacationPeriod(b) && b.startDate === start && b.endDate === end
+    );
+    if (duplicate) {
+      setVacFormError('Este período de férias já está cadastrado.');
+      return;
+    }
+    const nextList: BlockedPeriod[] = [
+      ...existing,
+      {
+        id: `vac_${start}_${end}`,
+        startDate: start,
+        endDate: end,
+        scope: 'all',
+        reason: 'Férias',
+        type: 'vacation',
+      },
+    ];
+    setSavingVacation(true);
+    try {
+      await onSavePersonBlockedPeriods(person, nextList);
+      setNewVacStart('');
+      setNewVacEnd('');
+    } finally {
+      setSavingVacation(false);
+    }
+  };
+
+  const handleRemoveVacationPeriod = async (
+    person: PersonnelProfile,
+    target: BlockedPeriod
+  ) => {
+    if (!onSavePersonBlockedPeriods || savingVacation) return;
+    const existing = person.blockedPeriods ?? [];
+    const nextList = existing.filter(
+      (b) =>
+        !(
+          b.startDate === target.startDate &&
+          b.endDate === target.endDate &&
+          (b.reason ?? '') === (target.reason ?? '')
+        )
+    );
+    setSavingVacation(true);
+    try {
+      await onSavePersonBlockedPeriods(person, nextList);
+    } finally {
+      setSavingVacation(false);
+    }
+  };
+
   const renderCellContent = (cell: MatrixCellData) => {
+    if (cell.primaryCode === 'F') {
+      return (
+        <span
+          title={cell.blockedReason ?? 'Férias'}
+          aria-label={cell.blockedReason ?? 'Férias'}
+          className={`inline-flex items-center justify-center w-full min-w-[44px] h-[28px] px-1.5 rounded-md border font-mono text-[10px] font-bold tracking-wider ${getCellBadgeStyle(
+            'F'
+          )} select-none`}
+        >
+          FÉR
+        </span>
+      );
+    }
     if (cell.primaryCode === 'X') {
       return (
         <span
@@ -538,6 +633,12 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
               1 2 3
             </span>
             <span>Folga</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5 text-[#F1F5F3]">
+            <span className="inline-flex items-center justify-center px-1.5 h-5 rounded border font-mono text-[10px] font-bold bg-[#050606] text-[#F1F5F3] border-[#3B4741]">
+              FÉR
+            </span>
+            <span>Férias</span>
           </span>
           <span className="inline-flex items-center gap-1.5 text-[#A4B3AB]">
             <span
@@ -1123,6 +1224,14 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
                                 </span>
                               ) : null;
                             })()}
+                            {row.summary.vacationDays > 0 && (
+                              <span
+                                title={`${row.summary.vacationDays} dia(s) de férias neste período`}
+                                className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-[#050606] text-[#F1F5F3] border border-[#3B4741]"
+                              >
+                                FÉRIAS
+                              </span>
+                            )}
                             {!row.person.active && (
                               <span className="text-[10px] font-mono text-[#FCA5A5]">
                                 (Inat.)
@@ -1143,11 +1252,14 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
                         const isToday = d.date === todayIso;
                         const hasEvents = cell.events.length > 0;
                         const isBlocked = cell.primaryCode === 'X';
+                        const isVacation = cell.primaryCode === 'F';
                         return (
                           <td
                             key={d.date}
                             className={`p-1 text-center border-r border-[#1C2521] align-middle ${
-                              isBlocked
+                              isVacation
+                                ? 'bg-[#050606]'
+                                : isBlocked
                                 ? 'bg-[#0D1210]'
                                 : isToday
                                 ? 'bg-[#13281E]/55'
@@ -1296,34 +1408,147 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
                 </button>
               </div>
 
-              {/* Admin-only quick scale eligibility switcher */}
-              {isAdmin && onSavePersonScaleMode && (
-                <div className="px-6 py-3 bg-[#0D1210] border-b border-[#1F2924] space-y-2">
-                  <div className="text-[11px] font-semibold text-[#C8D4CD]">
-                    Concorrência de Escala
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                    {SCALE_MODE_OPTIONS.map((mode) => {
-                      const active = getEffectiveScaleMode(inspectedRow.row.person) === mode;
-                      return (
-                        <button
-                          key={mode}
-                          type="button"
-                          disabled={savingScaleMode}
-                          onClick={() => void handleChangeScaleMode(inspectedRow.row.person, mode)}
-                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
-                            active
-                              ? 'bg-[#1C1810] text-[#DFBE78] border-[#63512C]'
-                              : 'bg-[#111614] text-[#A4B3AB] border-[#1F2924] hover:text-[#F1F5F3]'
-                          }`}
-                        >
-                          {SCALE_MODE_LABELS[mode]}
-                        </button>
-                      );
-                    })}
-                  </div>
+              {/* Admin-only quick scale eligibility switcher + Férias (Período em Preto) */}
+              {isAdmin && (onSavePersonScaleMode || onSavePersonBlockedPeriods) && (
+                <div className="px-6 py-3.5 bg-[#0D1210] border-b border-[#1F2924] space-y-3">
+                  {onSavePersonScaleMode && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-semibold text-[#C8D4CD]">
+                        Concorrência de Escala
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                        {SCALE_MODE_OPTIONS.map((mode) => {
+                          const active = getEffectiveScaleMode(inspectedRow.row.person) === mode;
+                          return (
+                            <button
+                              key={mode}
+                              type="button"
+                              disabled={savingScaleMode}
+                              onClick={() => void handleChangeScaleMode(inspectedRow.row.person, mode)}
+                              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-[#1C1810] text-[#DFBE78] border-[#63512C]'
+                                  : 'bg-[#111614] text-[#A4B3AB] border-[#1F2924] hover:text-[#F1F5F3]'
+                              }`}
+                            >
+                              {SCALE_MODE_LABELS[mode]}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {onSavePersonBlockedPeriods && (() => {
+                    const vacPeriods = getPersonVacationPeriods(inspectedRow.row.person);
+                    return (
+                      <div className="space-y-2 pt-2.5 border-t border-[#1F2924]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#F1F5F3]">
+                            <span className="inline-block w-3 h-3 rounded bg-[#050606] border border-[#3B4741]" />
+                            <Umbrella className="w-3.5 h-3.5 text-[#DFBE78]" />
+                            <span>Férias (Período em Preto)</span>
+                          </span>
+                          {vacPeriods.length > 0 && (
+                            <span className="text-[10px] font-mono text-[#A4B3AB]">
+                              {vacPeriods.length} período(s)
+                            </span>
+                          )}
+                        </div>
+
+                        {vacPeriods.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {vacPeriods.map((vac) => (
+                              <span
+                                key={`${vac.startDate}-${vac.endDate}`}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#050606] border border-[#3B4741] text-[11px] font-mono text-[#F1F5F3]"
+                              >
+                                <span>
+                                  {formatIsoDateBrShort(vac.startDate)} a{' '}
+                                  {formatIsoDateBrShort(vac.endDate)}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={savingVacation}
+                                  onClick={() =>
+                                    void handleRemoveVacationPeriod(inspectedRow.row.person, vac)
+                                  }
+                                  aria-label={`Remover férias de ${vac.startDate} a ${vac.endDate}`}
+                                  className="text-[#A4B3AB] hover:text-[#FCA5A5] cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                          <label className="sm:col-span-4 space-y-1 text-[10px] text-[#A4B3AB]">
+                            <span>De</span>
+                            <input
+                              type="date"
+                              value={newVacStart}
+                              onChange={(e) => {
+                                setVacFormError('');
+                                setNewVacStart(e.target.value);
+                              }}
+                              className="btl-input min-h-[34px] px-2 py-1 text-xs font-mono"
+                            />
+                          </label>
+                          <label className="sm:col-span-4 space-y-1 text-[10px] text-[#A4B3AB]">
+                            <span>Até</span>
+                            <input
+                              type="date"
+                              value={newVacEnd}
+                              onChange={(e) => {
+                                setVacFormError('');
+                                setNewVacEnd(e.target.value);
+                              }}
+                              className="btl-input min-h-[34px] px-2 py-1 text-xs font-mono"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            disabled={savingVacation || !newVacStart || !newVacEnd}
+                            onClick={() => void handleAddVacationPeriod(inspectedRow.row.person)}
+                            className="sm:col-span-4 btl-btn btl-btn-secondary min-h-[34px] px-2.5 py-1 text-xs disabled:opacity-50"
+                          >
+                            <Plus className="w-3.5 h-3.5 text-[#DFBE78]" />
+                            <span>{savingVacation ? 'Salvando...' : 'Adicionar férias'}</span>
+                          </button>
+                        </div>
+
+                        {vacFormError && (
+                          <div className="text-[11px] text-[#FCA5A5]">{vacFormError}</div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
+
+              {/* Public read-only vacation banner when soldier has registered vacations */}
+              {!isAdmin && (() => {
+                const vacPeriods = getPersonVacationPeriods(inspectedRow.row.person);
+                if (vacPeriods.length === 0) return null;
+                return (
+                  <div className="px-6 py-3 bg-[#050606] border-b border-[#28352F] flex flex-wrap items-center gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#F1F5F3]">
+                      <Umbrella className="w-3.5 h-3.5 text-[#DFBE78]" />
+                      <span>Férias:</span>
+                    </span>
+                    {vacPeriods.map((vac) => (
+                      <span
+                        key={`${vac.startDate}-${vac.endDate}`}
+                        className="px-2 py-0.5 rounded bg-[#111614] border border-[#3B4741] font-mono text-[11px] text-[#F1F5F3]"
+                      >
+                        {formatIsoDateBrShort(vac.startDate)} a {formatIsoDateBrShort(vac.endDate)}
+                      </span>
+                    ))}
+                  </div>
+                );
+              })()}
 
               {/* Individual Period Counters */}
               <div className="px-6 py-4 bg-[#0D1210] border-b border-[#1F2924] grid grid-cols-3 sm:grid-cols-6 gap-2 text-center font-mono tabular-nums">

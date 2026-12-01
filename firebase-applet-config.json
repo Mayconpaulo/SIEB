@@ -7,6 +7,6 @@
   "messagingSenderId": "184276496011",
   "measurementId": "",
   "oAuthClientId": "184276496011-kv0hlfv5hu9lpnjrjjpomaj3bvbg3cee.apps.googleusercontent.com",
-  "firestoreDatabaseId": "ai-studio-641c9a49-18af-4c21-a6f0-6d1ba60f7d84",
-  "recaptchaSiteKey": ""
+  "recaptchaSiteKey": "",
+  "firestoreDatabaseId": "ai-studio-641c9a49-18af-4c21-a6f0-6d1ba60f7d84"
 }

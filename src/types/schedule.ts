@@ -54,6 +54,7 @@ export interface BlockedPeriod {
   endDate: string; // YYYY-MM-DD
   scope: BlockedPeriodScope;
   reason: string;
+  type?: 'vacation' | 'blocked';
 }
 
 export interface PersonnelProfile {
@@ -66,7 +67,8 @@ export interface PersonnelProfile {
   active: boolean;
   seniorityOrder?: number; // 1-based official battalion seniority order (antiguidade)
   scaleMode?: PersonnelScaleMode; // Defaults to 'both' when omitted on legacy records
-  blockedPeriods?: BlockedPeriod[]; // Specific date intervals where soldier cannot pull duty
+  blockedPeriods?: BlockedPeriod[]; // Specific date intervals (férias or blocks) where soldier cannot pull duty
+  folgaSeedDate?: string; // Implied last duty date (YYYY-MM-DD) imported from spreadsheet baseline folga
   assignedScheduleIds?: string[]; // Explicit schedule IDs this soldier belongs to (overrides default rank grouping)
   createdAt?: string;
   updatedAt?: string;
@@ -94,7 +96,7 @@ export interface MissionRecord {
   updatedAt?: string;
 }
 
-export type ActivityCode = 'P' | 'V' | 'M' | 'R' | 'X' | '—';
+export type ActivityCode = 'P' | 'V' | 'M' | 'R' | 'F' | 'X' | '—';
 
 export type ActiveEventCode = 'P' | 'V' | 'M';
 
@@ -120,6 +122,7 @@ export interface MatrixCellData {
   displayLabel?: string;
   restDayNumber?: number;
   blockedReason?: string;
+  isVacation?: boolean;
 }
 
 export interface MatrixRowSummary {
@@ -129,6 +132,7 @@ export interface MatrixRowSummary {
   missionCount: number; // distinct missions in period
   restDays: number; // Automatic folga days (1, 2, 3...) counted in period
   currentRestDays: number | null; // Most recent consecutive folga day number in period
+  vacationDays: number; // F (Férias / black shaded days)
   blockedDays: number; // X (days where soldier does not compete for that scale)
   engagedDays: number; // unique days with P, V, or M
   unregisteredDays: number; // days with '—' before first duty
@@ -137,6 +141,7 @@ export interface MatrixRowSummary {
 export interface RestOrderCandidate {
   person: PersonnelProfile;
   eligibleForScale: boolean;
+  isOnVacation?: boolean;
   ineligibleReason?: string;
   busyOnTargetDate: boolean;
   busyReason?: string;
@@ -164,6 +169,7 @@ export interface ImportRowCandidate {
   warName: string;
   rank: string;
   company: string;
+  seniorityOrder?: number;
 }
 
 export interface ImportPreviewItem {

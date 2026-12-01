@@ -173,13 +173,18 @@ export const DutyAssignmentBadge: React.FC<DutyAssignmentBadgeProps> = ({
           e.stopPropagation();
           onInspectSwap?.(parsed.scheduledLabel, subLabel);
         }}
-        title={`Troca de serviço (escalado: ${parsed.scheduledLabel}) — clique para detalhes`}
-        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-left font-semibold text-[#7DD3FC] bg-[#102431] border-[#275776] hover:bg-[#153143] hover:border-[#38BDF8] transition-colors cursor-pointer ${
+        title={`Troca de serviço: ficou ${subLabel} no lugar de ${parsed.scheduledLabel} — clique para detalhes`}
+        className={`inline-flex flex-col items-start px-2 py-1 rounded-md border text-left bg-[#102431] border-[#275776] hover:bg-[#153143] hover:border-[#38BDF8] transition-colors cursor-pointer max-w-full ${
           isMatch ? 'ring-2 ring-[#DFBE78]' : ''
         }`}
       >
-        <ArrowLeftRight className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
-        <span>{parsed.substituteLabel}</span>
+        <span className="inline-flex items-center gap-1.5 text-xs sm:text-[13px] font-semibold text-[#7DD3FC] leading-tight">
+          <ArrowLeftRight className="w-3 h-3 text-[#38BDF8] shrink-0" />
+          <span className="truncate">{parsed.substituteLabel}</span>
+        </span>
+        <span className="text-[10px] font-normal text-[#A4B3AB] leading-tight mt-0.5 truncate max-w-full">
+          Esc: {parsed.scheduledLabel}
+        </span>
       </button>
     );
   }

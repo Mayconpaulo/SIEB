@@ -1,10 +1,15 @@
 import React, { useMemo, useState } from 'react';
 import { motion } from 'motion/react';
-import { ArrowUpRight, Search, X } from 'lucide-react';
+import { ArrowUpRight, Search, Umbrella, X } from 'lucide-react';
 import { formatFullDatePt } from '../data/initialSchedules';
-import { parseDutyCell } from '../lib/matrixEngine';
+import {
+  formatIsoDateBrShort,
+  formatPersonnelDisplay,
+  getPersonVacationPeriods,
+  parseDutyCell,
+} from '../lib/matrixEngine';
 import { STAGGER_CONTAINER, STAGGER_ITEM } from '../lib/motion';
-import type { ScheduleEntry, ScheduleModel } from '../types/schedule';
+import type { PersonnelProfile, ScheduleEntry, ScheduleModel } from '../types/schedule';
 import {
   DutyAssignmentBadge,
   DutySwapDetailModal,
@@ -14,6 +19,7 @@ import {
 interface SoldierSearchViewProps {
   schedules: ScheduleModel[];
   entriesBySchedule: Record<string, ScheduleEntry[]>;
+  personnel?: PersonnelProfile[];
   initialQuery: string;
   todayIso: string;
   onJumpToDuty: (scheduleId: string, dateIso: string) => void;
@@ -40,6 +46,7 @@ function normalizeText(v: string): string {
 export const SoldierSearchView: React.FC<SoldierSearchViewProps> = ({
   schedules,
   entriesBySchedule,
+  personnel = [],
   initialQuery,
   todayIso,
   onJumpToDuty,
@@ -50,6 +57,31 @@ export const SoldierSearchView: React.FC<SoldierSearchViewProps> = ({
   const [swapDetail, setSwapDetail] = useState<SwapDetailTarget | null>(null);
 
   const normalized = normalizeText(queryText.trim());
+
+  const matchedVacations = useMemo(() => {
+    if (!normalized) return [];
+    const results: {
+      person: PersonnelProfile;
+      periods: { startDate: string; endDate: string; isActiveToday: boolean }[];
+    }[] = [];
+    for (const p of personnel) {
+      if (!p.active) continue;
+      const hay = normalizeText(`${p.rank} ${p.warName} ${p.fullName}`);
+      if (!hay.includes(normalized)) continue;
+      const vacs = getPersonVacationPeriods(p).filter((v) => !onlyUpcoming || v.endDate >= todayIso);
+      if (vacs.length > 0) {
+        results.push({
+          person: p,
+          periods: vacs.map((v) => ({
+            startDate: v.startDate,
+            endDate: v.endDate,
+            isActiveToday: todayIso >= v.startDate && todayIso <= v.endDate,
+          })),
+        });
+      }
+    }
+    return results;
+  }, [personnel, normalized, onlyUpcoming, todayIso]);
 
   const matches = useMemo<DutyMatch[]>(() => {
     if (!normalized) return [];
@@ -184,6 +216,43 @@ export const SoldierSearchView: React.FC<SoldierSearchViewProps> = ({
 
       {normalized && (
         <div className="space-y-3">
+          {matchedVacations.length > 0 && (
+            <div className="rounded-xl bg-[#050606] border border-[#3B4741] p-4 space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#F1F5F3]">
+                <Umbrella className="w-4 h-4 text-[#DFBE78]" />
+                <span>Períodos de Férias Registrados</span>
+              </div>
+              <div className="divide-y divide-[#1C2521]">
+                {matchedVacations.map(({ person, periods }) => (
+                  <div
+                    key={person.id}
+                    className="py-2 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <span className="font-semibold text-[#F1F5F3]">
+                      {formatPersonnelDisplay(person)}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {periods.map((v) => (
+                        <span
+                          key={`${v.startDate}-${v.endDate}`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded bg-[#111614] border border-[#3B4741] font-mono text-[11px] text-[#F1F5F3]"
+                        >
+                          <span>
+                            FÉRIAS · {formatIsoDateBrShort(v.startDate)} a{' '}
+                            {formatIsoDateBrShort(v.endDate)}
+                          </span>
+                          {v.isActiveToday && (
+                            <span className="text-[10px] font-bold text-[#DFBE78]">(Em curso)</span>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="flex items-center justify-between text-xs text-[#A4B3AB]">
             <span className="tabular-nums">
               <strong className="text-[#DFBE78]">{matches.length}</strong>{' '}

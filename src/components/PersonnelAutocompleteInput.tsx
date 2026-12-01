@@ -508,16 +508,25 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
 
                         <div className="text-right shrink-0 max-w-[185px]">
                           {!cand.eligibleForScale ? (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[#FCA5A5]">
-                              <Ban className="w-3 h-3 shrink-0" />
-                              <span>
-                                {cand.person.scaleMode === 'red_only'
-                                  ? 'Só Vermelha'
-                                  : cand.person.scaleMode === 'black_only'
-                                  ? 'Só Preta'
-                                  : 'Não concorre'}
+                            cand.isOnVacation ? (
+                              <span
+                                title={cand.ineligibleReason || 'Em férias'}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#050606] border border-[#3B4741] text-[10px] font-mono font-bold text-[#F1F5F3]"
+                              >
+                                <span>FÉRIAS</span>
                               </span>
-                            </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[#FCA5A5]">
+                                <Ban className="w-3 h-3 shrink-0" />
+                                <span>
+                                  {cand.person.scaleMode === 'red_only'
+                                    ? 'Só Vermelha'
+                                    : cand.person.scaleMode === 'black_only'
+                                    ? 'Só Preta'
+                                    : cand.ineligibleReason || 'Não concorre'}
+                                </span>
+                              </span>
+                            )
                           ) : cand.busyOnTargetDate ? (
                             <span className="text-[10px] font-medium text-[#DFBE78]">
                               {cand.busyReason}

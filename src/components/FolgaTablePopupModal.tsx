@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { SPRING_MODAL, TRANSITION_MICRO } from '../lib/motion';
 import type {
+  BlockedPeriod,
   CalendarDayOverride,
   MissionRecord,
   PersonnelProfile,
@@ -37,6 +38,10 @@ interface FolgaTablePopupModalProps {
   onSavePersonScaleMode?: (
     person: PersonnelProfile,
     scaleMode: PersonnelScaleMode
+  ) => Promise<void>;
+  onSavePersonBlockedPeriods?: (
+    person: PersonnelProfile,
+    blockedPeriods: BlockedPeriod[]
   ) => Promise<void>;
 }
 
@@ -120,6 +125,7 @@ export const FolgaTablePopupModal: React.FC<FolgaTablePopupModalProps> = ({
   activeMonth0,
   onSaveDayScale,
   onSavePersonScaleMode,
+  onSavePersonBlockedPeriods,
 }) => {
   const [popoutMode, setPopoutMode] = useState<'none' | 'window' | 'pip'>('none');
   const [popoutContainer, setPopoutContainer] = useState<HTMLElement | null>(null);
@@ -266,6 +272,7 @@ export const FolgaTablePopupModal: React.FC<FolgaTablePopupModalProps> = ({
       initialMonth0={activeMonth0}
       onSaveDayScale={onSaveDayScale}
       onSavePersonScaleMode={onSavePersonScaleMode}
+      onSavePersonBlockedPeriods={onSavePersonBlockedPeriods}
     />
   );
 

@@ -10,6 +10,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  CloudDownload,
   CloudUpload,
   ExternalLink,
   Eye,
@@ -34,9 +35,14 @@ import {
 import {
   formatFullDatePt,
   formatShortDatePt,
+  generateCalendarMonthEntries,
+  generateCalendarYearEntries,
   generateDateRangeEntries,
   getDayOfWeekPt,
+  getDaysInMonth,
+  getDaysInYear,
   INITIAL_SCHEDULES,
+  isLeapYear,
   slugifyId,
 } from '../data/initialSchedules';
 import {
@@ -59,9 +65,12 @@ import {
 } from '../lib/googleSheetsService';
 import { MONTH_NAMES_PT_FULL } from '../lib/guesDocumentParser';
 import {
+  extractMilitaryMentionsFromCell,
+  findMatchingPersonnel,
   formatDutyCell,
   formatPersonnelDisplay,
   inferRankFilterFromScheduleContext,
+  isEnlistedSoldierRank,
   isNoServiceMarker,
   NO_SERVICE_MARKER,
   parseDutyCell,
@@ -75,11 +84,11 @@ import {
   VIEW_VARIANTS,
 } from '../lib/motion';
 import {
-  autoRegisterPersonnelFromScheduleCells,
   countPendingBattalionSync,
   createPersonnelProfile,
   saveCalendarDayOverride,
   syncBattalionPersonnelToFirestore,
+  updatePersonnelBlockedPeriods,
   updatePersonnelScaleMode,
 } from '../lib/personnelService';
 import {
@@ -94,9 +103,11 @@ import {
 } from '../lib/scheduleService';
 import {
   BLUEPRINT_LIMITS,
+  MILITARY_RANKS,
   SCALE_MODE_LABELS,
   type AdminAccount,
   type AuditLogEntry,
+  type BlockedPeriod,
   type CalendarDayOverride,
   type ColumnKind,
   type MissionRecord,
@@ -110,11 +121,17 @@ import { AdminMissionsLeavesTab } from './AdminMissionsLeavesTab';
 import { AdminPersonnelTab } from './AdminPersonnelTab';
 import { AdminUsersTab } from './AdminUsersTab';
 import { AuditHistoryView } from './AuditHistoryView';
+import {
+  ConfirmNewPersonnelModal,
+  computeSeniorityOrderForPlacement,
+  type ConfirmedNewPersonnelPayload,
+} from './ConfirmNewPersonnelModal';
 import { DynamicMatrixView } from './DynamicMatrixView';
 import { FolgaTablePopupModal } from './FolgaTablePopupModal';
 import { GuesImportModal } from './GuesImportModal';
 import { MultiAssignSeniorityModal } from './MultiAssignSeniorityModal';
 import { PersonnelAutocompleteInput } from './PersonnelAutocompleteInput';
+import { SpreadsheetNovDecImportModal } from './SpreadsheetNovDecImportModal';
 
 interface AdminDashboardProps {
   adminToken: string;
@@ -208,8 +225,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         selectedScheduleId?: string;
         showPreviewModal?: boolean;
         showPeriodModal?: boolean;
-        periodStart?: string;
-        periodEnd?: string;
+        periodMode?: 'year' | 'month';
+        periodYear?: number;
+        periodMonth0?: number;
+        periodTargetScope?: 'current' | 'all';
         editingModel?: {
           mode: 'create' | 'edit';
           id: string;
@@ -238,10 +257,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     restoredAdmin?.showPreviewModal ?? false
   );
 
-  // Add period modal
+  // Add period modal (Calendar-connected: Full Year or Specific Month + Year)
+  const defaultPeriodYear = Number(todayIso.slice(0, 4)) || 2026;
+  const defaultPeriodMonth0 = Math.max(0, Math.min(11, (Number(todayIso.slice(5, 7)) || 1) - 1));
   const [showPeriodModal, setShowPeriodModal] = useState(restoredAdmin?.showPeriodModal ?? false);
-  const [periodStart, setPeriodStart] = useState(restoredAdmin?.periodStart ?? '2026-12-02');
-  const [periodEnd, setPeriodEnd] = useState(restoredAdmin?.periodEnd ?? '2026-12-31');
+  const [periodMode, setPeriodMode] = useState<'year' | 'month'>(
+    restoredAdmin?.periodMode ?? 'year'
+  );
+  const [periodYear, setPeriodYear] = useState<number>(
+    restoredAdmin?.periodYear ?? defaultPeriodYear
+  );
+  const [periodMonth0, setPeriodMonth0] = useState<number>(
+    restoredAdmin?.periodMonth0 ?? defaultPeriodMonth0
+  );
+  const [periodTargetScope, setPeriodTargetScope] = useState<'current' | 'all'>(
+    restoredAdmin?.periodTargetScope ?? 'current'
+  );
+
+  // Mandatory confirmation + seniority modal for quick-creating personnel from cells
+  const [pendingQuickCreate, setPendingQuickCreate] = useState<{
+    initial: { fullName: string; warName: string; rank: string; company?: string };
+    resolve: (profile: PersonnelProfile | null) => void;
+  } | null>(null);
+  const [quickCreateBusy, setQuickCreateBusy] = useState(false);
+
+  // Newly typed unregistered soldiers detected before publishing draft changes
+  const [pendingPublishNewSoldiers, setPendingPublishNewSoldiers] = useState<
+    {
+      key: string;
+      include: boolean;
+      rank: string;
+      fullName: string;
+      warName: string;
+      seniorityOrder: string;
+    }[]
+  >([]);
+  const [publishNewSoldiersConfirmed, setPublishNewSoldiersConfirmed] = useState(false);
 
   // Rename single entry date modal
   const [renamingEntry, setRenamingEntry] = useState<ScheduleEntry | null>(null);
@@ -283,9 +334,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [filterDateFrom, setFilterDateFrom] = useState('');
   const [filterDateTo, setFilterDateTo] = useState('');
 
-  // Multi-Assign by Seniority modal, GUEs PDF Import modal & Folga Pop-up / 2nd Monitor modal
+  // Multi-Assign by Seniority modal, GUEs PDF Import modal, Spreadsheet Nov/Dec Import & Folga Pop-up
   const [multiAssignDate, setMultiAssignDate] = useState<string | null>(null);
   const [showGuesImportModal, setShowGuesImportModal] = useState(false);
+  const [showSpreadsheetImportModal, setShowSpreadsheetImportModal] = useState(false);
   const [showFolgaPopup, setShowFolgaPopup] = useState(false);
 
   useEffect(() => {
@@ -412,8 +464,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     selectedScheduleId,
     showPreviewModal,
     showPeriodModal,
-    periodStart,
-    periodEnd,
+    periodMode,
+    periodYear,
+    periodMonth0,
+    periodTargetScope,
     editingModel,
   });
   adminSnapshotRef.current = {
@@ -421,8 +475,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     selectedScheduleId,
     showPreviewModal,
     showPeriodModal,
-    periodStart,
-    periodEnd,
+    periodMode,
+    periodYear,
+    periodMonth0,
+    periodTargetScope,
     editingModel,
   };
 
@@ -489,6 +545,104 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [draftEntries, savedEntries, selectedSchedule]);
 
   const modifiedDatesSet = useMemo(() => new Set(pendingDiffs.map((d) => d.date)), [pendingDiffs]);
+
+  // Scan modified cells whenever Preview Modal opens to require confirmation + seniority for any unregistered military names
+  useEffect(() => {
+    if (!showPreviewModal || !selectedSchedule) {
+      setPendingPublishNewSoldiers([]);
+      setPublishNewSoldiersConfirmed(false);
+      return;
+    }
+
+    const seenKeys = new Set<string>();
+    const detected: {
+      key: string;
+      include: boolean;
+      rank: string;
+      fullName: string;
+      warName: string;
+      seniorityOrder: string;
+    }[] = [];
+
+    const changedEntries = draftEntries.filter((e) => modifiedDatesSet.has(e.date));
+    for (const entry of changedEntries) {
+      for (const col of selectedSchedule.columns) {
+        const val = (entry.assignments[col.id] ?? '').trim();
+        if (!val || isNoServiceMarker(val)) continue;
+        const { allMentions } = extractMilitaryMentionsFromCell(val);
+        for (const mention of allMentions) {
+          if (isEnlistedSoldierRank(mention.rank)) continue;
+          if (findMatchingPersonnel(mention, personnel)) continue;
+          if (seenKeys.has(mention.normalizedKey)) continue;
+          seenKeys.add(mention.normalizedKey);
+          const defaultOrder = computeSeniorityOrderForPlacement(
+            'bottom',
+            '',
+            mention.rank,
+            personnel
+          ).seniorityOrder;
+          detected.push({
+            key: mention.normalizedKey,
+            include: true,
+            rank: mention.rank,
+            fullName: mention.fullName,
+            warName: mention.warName,
+            seniorityOrder: String(defaultOrder),
+          });
+        }
+      }
+    }
+
+    setPendingPublishNewSoldiers(detected);
+    setPublishNewSoldiersConfirmed(false);
+  }, [showPreviewModal, selectedSchedule, draftEntries, modifiedDatesSet, personnel]);
+
+  // Live calendar preview for "Criar Novo Período" modal
+  const periodPreview = useMemo(() => {
+    const targetSchedules =
+      periodTargetScope === 'all' ? schedules : selectedSchedule ? [selectedSchedule] : [];
+    const totalDays =
+      periodMode === 'year'
+        ? getDaysInYear(periodYear)
+        : getDaysInMonth(periodYear, periodMonth0);
+
+    let totalNewAcrossTargets = 0;
+    let totalExistingAcrossTargets = 0;
+
+    for (const sched of targetSchedules) {
+      const existingSet = new Set((entriesBySchedule[sched.id] ?? []).map((e) => e.date));
+      const generated =
+        periodMode === 'year'
+          ? generateCalendarYearEntries(sched.id, periodYear, [])
+          : generateCalendarMonthEntries(sched.id, periodYear, periodMonth0, []);
+      for (const g of generated) {
+        if (existingSet.has(g.date)) totalExistingAcrossTargets += 1;
+        else totalNewAcrossTargets += 1;
+      }
+    }
+
+    const rangeLabel =
+      periodMode === 'year'
+        ? `01/01/${periodYear} a 31/12/${periodYear} · 12 meses completos (${totalDays} dias)`
+        : `01/${String(periodMonth0 + 1).padStart(2, '0')}/${periodYear} a ${String(totalDays).padStart(2, '0')}/${String(periodMonth0 + 1).padStart(2, '0')}/${periodYear} · ${MONTH_NAMES_PT_FULL[periodMonth0]}/${periodYear} (${totalDays} dias)`;
+
+    return {
+      totalDays,
+      targetCount: targetSchedules.length,
+      totalNewAcrossTargets,
+      totalExistingAcrossTargets,
+      rangeLabel,
+      isLeap: isLeapYear(periodYear),
+    };
+  }, [
+    periodMode,
+    periodYear,
+    periodMonth0,
+    periodTargetScope,
+    schedules,
+    selectedSchedule,
+    entriesBySchedule,
+  ]);
 
   const availableEntryYears = useMemo(() => {
     const set = new Set<string>([todayParts.year, String(Number(todayParts.year) + 1)]);
@@ -794,56 +948,105 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleSaveMatrixPersonBlockedPeriods = async (
+    person: PersonnelProfile,
+    blockedPeriods: BlockedPeriod[]
+  ) => {
+    setFeedback(null);
+    setBusyMessage('Salvando períodos de férias...');
+    try {
+      await updatePersonnelBlockedPeriods(adminToken, person, blockedPeriods);
+      setFeedback({
+        type: 'success',
+        text: `Férias de ${formatPersonnelDisplay(person)} atualizadas no sistema.${
+          googleAccessToken
+            ? ' Use "Sincronizar tudo agora" para pintar os dias em preto na planilha vinculada.'
+            : ''
+        }`,
+      });
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      setBusyMessage('');
+    }
+  };
+
   const handleQuickCreateFromCell = async (rawInput: string): Promise<PersonnelProfile | null> => {
     const parsed = parseMilitaryInput(rawInput);
     if (!parsed) return null;
-    try {
-      const { profile, created } = await createPersonnelProfile(
-        adminToken,
-        {
+
+    // If this soldier already exists in the roster, return directly without prompting
+    const existing = findMatchingPersonnel(parsed, personnel);
+    if (existing) return existing;
+
+    return new Promise<PersonnelProfile | null>((resolve) => {
+      setPendingQuickCreate({
+        initial: {
           fullName: parsed.fullName,
           warName: parsed.warName,
           rank: parsed.rank,
           company: '',
         },
-        personnel
-      );
+        resolve,
+      });
+    });
+  };
+
+  const handleConfirmQuickCreate = async (payload: ConfirmedNewPersonnelPayload) => {
+    if (!pendingQuickCreate) return;
+    setQuickCreateBusy(true);
+    try {
+      const { profile, created } = await createPersonnelProfile(adminToken, payload, personnel);
       if (created) {
         setFeedback({
           type: 'success',
-          text: `Militar "${formatPersonnelDisplay(profile)}" cadastrado automaticamente na base do efetivo.`,
+          text: `Militar "${formatPersonnelDisplay(profile)}" cadastrado com antiguidade #${payload.seniorityOrder}.`,
         });
       }
-      return profile;
+      pendingQuickCreate.resolve(profile);
+      setPendingQuickCreate(null);
     } catch (err) {
       handleActionError(err);
-      return null;
+      pendingQuickCreate.resolve(null);
+      setPendingQuickCreate(null);
+    } finally {
+      setQuickCreateBusy(false);
     }
   };
 
-  const handleConnectGoogleSheets = async () => {
-    if (connectingGoogleSheets) return;
+  const handleCancelQuickCreate = () => {
+    if (pendingQuickCreate) {
+      pendingQuickCreate.resolve(null);
+      setPendingQuickCreate(null);
+    }
+  };
+
+  const handleConnectGoogleSheets = async (): Promise<string | null> => {
+    if (connectingGoogleSheets) return googleAccessToken;
     setConnectingGoogleSheets(true);
     setFeedback(null);
     try {
-      const token = await connectGoogleSheetsPopup();
+      const res = await connectGoogleSheetsPopup();
+      const token = res?.accessToken ?? null;
       if (token) {
         setFeedback({
           type: 'success',
-          text: 'Google Sheets conectado. As alterações publicadas nas escalas serão espelhadas na planilha vinculada.',
+          text: 'Google Drive / Planilhas conectado. Alterações publicadas e férias (células em preto) serão espelhadas diretamente na planilha vinculada.',
         });
+        return token;
       } else {
         setFeedback({
           type: 'error',
-          text: 'Não foi possível obter a permissão do Google Sheets. Tente novamente.',
+          text: 'Não foi possível obter a permissão do Google Drive / Planilhas. Tente novamente.',
         });
+        return null;
       }
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code;
       if (code === 'auth/popup-closed-by-user') {
         setFeedback({
           type: 'error',
-          text: 'Autorização do Google Sheets cancelada.',
+          text: 'Autorização do Google cancelada.',
         });
       } else if (code === 'auth/popup-blocked') {
         setFeedback({
@@ -853,6 +1056,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       } else {
         handleActionError(err);
       }
+      return null;
     } finally {
       setConnectingGoogleSheets(false);
     }
@@ -864,12 +1068,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return;
     }
     setConfirmAction({
-      title: 'Sincronizar todas as escalas com o Google Sheets',
+      title: 'Sincronizar todas as escalas e férias com a Planilha vinculada',
       description:
-        'Esta ação atualizará as abas de folga (Maj, Cap, Ten, Adj, 3º Sgt, Cb) e a aba de backup completo "Escalas SIEB" na planilha Google vinculada com os dados atuais do sistema.',
+        'Esta ação gravará diretamente na planilha vinculada (Google Drive / Sheets) os serviços de todas as abas de folga, pintará em preto os dias de férias cadastrados e atualizará a aba "Escalas SIEB".',
       confirmLabel: 'Confirmar sincronização',
       variant: 'primary',
-      busyLabel: 'Sincronizando todas as escalas com o Google Sheets...',
+      busyLabel: 'Sincronizando escalas e férias com a planilha vinculada...',
       onConfirm: async () => {
         try {
           const result = await syncScheduleChangesToGoogleSheets(googleAccessToken, {
@@ -879,7 +1083,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           });
           setFeedback({
             type: 'success',
-            text: `Google Sheets atualizado: ${result.updatedFolgaCells} célula(s) de folga gravadas e ${result.backupRowsWritten} registro(s) na aba "${BACKUP_MIRROR_SHEET_TITLE}".${
+            text: `Planilha atualizada: ${result.updatedFolgaCells} célula(s) de SV/folga gravadas${
+              result.vacationCellsPainted > 0
+                ? `, ${result.vacationCellsPainted} célula(s) de férias pintadas em preto`
+                : ''
+            } e ${result.backupRowsWritten} registro(s) na aba "${BACKUP_MIRROR_SHEET_TITLE}".${
               result.unmatchedCount > 0
                 ? ` (${result.unmatchedCount} militar(es) sem linha correspondente nas abas de folga foram mantidos na aba ${BACKUP_MIRROR_SHEET_TITLE}.)`
                 : ''
@@ -890,7 +1098,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             setGoogleAccessToken(null);
             setFeedback({
               type: 'error',
-              text: 'Permissão do Google Sheets expirada. Clique em "Conectar Google Sheets" para reconectar.',
+              text: 'Permissão do Google Drive / Planilhas expirada. Clique em "Conectar Google Planilhas" para reconectar.',
             });
             return;
           }
@@ -911,20 +1119,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return;
     }
 
+    const soldiersToRegister = pendingPublishNewSoldiers.filter((s) => s.include);
+    if (soldiersToRegister.length > 0 && !publishNewSoldiersConfirmed) {
+      setFeedback({
+        type: 'error',
+        text: 'Confirme o nome completo, o nome de guerra e a antiguidade dos novos militares antes de publicar.',
+      });
+      return;
+    }
+
     setFeedback(null);
     setBusyMessage('Salvando alterações e sincronizando efetivo...');
     try {
       const changedEntries = draftEntries.filter((e) => modifiedDatesSet.has(e.date));
       const savedByDate = new Map(savedEntries.map((e) => [e.date, e]));
       const removedCellValuesByDate = new Map<string, string[]>();
-      const allCellValues: string[] = [];
 
       for (const entry of changedEntries) {
         const orig = savedByDate.get(entry.date);
         for (const col of selectedSchedule.columns) {
           const val = (entry.assignments[col.id] ?? '').trim();
-          if (val) allCellValues.push(val);
-
           const prevVal = (orig?.assignments[col.id] ?? '').trim();
           if (prevVal && prevVal !== val) {
             const list = removedCellValuesByDate.get(entry.date) ?? [];
@@ -934,11 +1148,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
       }
 
-      const newlyRegistered = await autoRegisterPersonnelFromScheduleCells(
-        adminToken,
-        allCellValues,
-        personnel
-      );
+      const newlyRegistered: PersonnelProfile[] = [];
+      let workingPersonnel = [...personnel];
+      for (const item of soldiersToRegister) {
+        const cleanFull = item.fullName.trim();
+        const cleanWar = (item.warName.trim() || cleanFull).toUpperCase();
+        if (cleanFull.length < 2 || cleanWar.length < 2) continue;
+        const parsedOrder = Number(item.seniorityOrder.replace(',', '.'));
+        const safeOrder =
+          Number.isFinite(parsedOrder) && parsedOrder >= 0.001 && parsedOrder <= 99999
+            ? Math.round(parsedOrder * 1000) / 1000
+            : undefined;
+        const { profile, created } = await createPersonnelProfile(
+          adminToken,
+          {
+            fullName: cleanFull,
+            warName: cleanWar,
+            rank: item.rank.trim(),
+            company: '',
+            seniorityOrder: safeOrder,
+          },
+          workingPersonnel
+        );
+        if (created) {
+          newlyRegistered.push(profile);
+          workingPersonnel = [...workingPersonnel, profile];
+        }
+      }
 
       const summary = `${pendingDiffs.length} alteração(ões) em ${changedEntries.length} data(s)`;
       const details = pendingDiffs
@@ -975,19 +1211,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           const syncRes = await syncScheduleChangesToGoogleSheets(googleAccessToken, {
             schedules,
             entriesBySchedule: nextEntriesBySchedule,
-            personnel: [...personnel, ...newlyRegistered],
+            personnel: workingPersonnel,
             targetDates: Array.from(modifiedDatesSet),
             removedCellValuesByDate,
           });
-          sheetsStatusNote = ` Planilha Google atualizada (${syncRes.updatedFolgaCells} célula(s) de folga + ${BACKUP_MIRROR_SHEET_TITLE}).`;
+          sheetsStatusNote = ` Planilha vinculada atualizada (${syncRes.updatedFolgaCells} célula(s) de SV/folga${
+            syncRes.vacationCellsPainted > 0
+              ? ` + ${syncRes.vacationCellsPainted} dia(s) de férias em preto`
+              : ''
+          } + ${BACKUP_MIRROR_SHEET_TITLE}).`;
         } catch (sheetsErr) {
           if (sheetsErr instanceof GoogleSheetsAuthError) {
             setGoogleAccessToken(null);
             sheetsStatusNote =
-              ' Aviso: sessão do Google Sheets expirou; reconecte para sincronizar a planilha.';
+              ' Aviso: sessão do Google expirou; reconecte para sincronizar a planilha.';
           } else {
             sheetsStatusNote =
-              ' Aviso: alterações salvas no site, mas houve falha ao atualizar o Google Sheets.';
+              ' Aviso: alterações salvas no site, mas houve falha ao atualizar a planilha vinculada.';
           }
         }
       }
@@ -997,7 +1237,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         type: 'success',
         text:
           (newlyRegistered.length > 0
-            ? `Alterações publicadas e ${newlyRegistered.length} novo(s) militar(es) cadastrado(s) automaticamente na base do efetivo.`
+            ? `Alterações publicadas e ${newlyRegistered.length} novo(s) militar(es) confirmado(s) e cadastrado(s) na base do efetivo.`
             : 'Alterações salvas e refletidas automaticamente na planilha dinâmica.') +
           sheetsStatusNote,
       });
@@ -1019,46 +1259,95 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return;
     }
 
-    const generated = generateDateRangeEntries(
-      selectedSchedule.id,
-      periodStart,
-      periodEnd,
-      selectedSchedule.columns.map((c) => c.id)
-    );
-    if (generated.length === 0) {
+    const targetSchedules =
+      periodTargetScope === 'all' ? schedules : [selectedSchedule];
+
+    // Map any admin calendar overrides (feriados/escala vermelha/preta) to apply faithfully
+    const customHolidays: Record<string, string> = {};
+    for (const [iso, ov] of Object.entries(calendarDays)) {
+      if (ov.isRedScale) {
+        customHolidays[iso] = ov.holidayLabel || 'Feriado';
+      }
+    }
+
+    const plan: { schedule: ScheduleModel; newEntries: ScheduleEntry[] }[] = [];
+    let totalNew = 0;
+
+    for (const sched of targetSchedules) {
+      const colIds = sched.columns.map((c) => c.id);
+      const generatedRaw =
+        periodMode === 'year'
+          ? generateCalendarYearEntries(sched.id, periodYear, colIds, customHolidays)
+          : generateCalendarMonthEntries(sched.id, periodYear, periodMonth0, colIds, customHolidays);
+
+      // Honor explicit admin calendar overrides (including turning off a default holiday)
+      const generated = generatedRaw.map((entry) => {
+        const ov = calendarDays[entry.date];
+        if (!ov) return entry;
+        return {
+          ...entry,
+          isRedScale: ov.isRedScale,
+          holidayLabel: ov.holidayLabel,
+        };
+      });
+
+      const existingDates = new Set((entriesBySchedule[sched.id] ?? []).map((r) => r.date));
+      const onlyNew = generated.filter((g) => !existingDates.has(g.date));
+      if (onlyNew.length > 0) {
+        plan.push({ schedule: sched, newEntries: onlyNew });
+        totalNew += onlyNew.length;
+      }
+    }
+
+    if (totalNew === 0) {
       setFeedback({
         type: 'error',
-        text: 'Período inválido. Verifique se a data inicial é anterior ou igual à data final (máximo 120 dias por lote).',
+        text:
+          periodTargetScope === 'all'
+            ? 'Todas as datas desse período já existem em todas as escalas.'
+            : 'Todas as datas desse período já existem nesta escala.',
       });
       return;
     }
 
-    const existingDates = new Set(savedEntries.map((r) => r.date));
-    const onlyNew = generated.filter((g) => !existingDates.has(g.date));
-    if (onlyNew.length === 0) {
-      setFeedback({
-        type: 'error',
-        text: 'Todas as datas desse período já existem nesta escala.',
-      });
-      return;
-    }
+    const periodTitle =
+      periodMode === 'year'
+        ? `Ano inteiro ${periodYear} (Jan a Dez)`
+        : `${MONTH_NAMES_PT_FULL[periodMonth0]}/${periodYear}`;
 
-    setBusyMessage(`Criando ${onlyNew.length} nova(s) data(s)...`);
     setFeedback(null);
     try {
-      await saveEntriesBatch(
-        adminToken,
-        selectedSchedule,
-        onlyNew,
-        [],
-        'create_period',
-        `Novo período adicionado: ${formatShortDatePt(onlyNew[0].date)} a ${formatShortDatePt(onlyNew[onlyNew.length - 1].date)}`,
-        `${onlyNew.length} novas datas geradas preservando os registros anteriores.`
-      );
+      for (let i = 0; i < plan.length; i += 1) {
+        const { schedule, newEntries } = plan[i];
+        setBusyMessage(
+          plan.length > 1
+            ? `Gerando ${periodTitle} (${i + 1}/${plan.length}: ${schedule.shortCode} · ${newEntries.length} dias)...`
+            : `Gerando ${periodTitle} (${newEntries.length} dias)...`
+        );
+        await saveEntriesBatch(
+          adminToken,
+          schedule,
+          newEntries,
+          [],
+          'create_period',
+          `Período adicionado (${periodTitle}): ${formatShortDatePt(newEntries[0].date)} a ${formatShortDatePt(newEntries[newEntries.length - 1].date)}`,
+          `${newEntries.length} datas conectadas ao calendário oficial preservando registros anteriores.`
+        );
+      }
+
       setShowPeriodModal(false);
+      setFilterDateFrom('');
+      setFilterDateTo('');
+      setFilterYear(String(periodYear));
+      setFilterMonth(
+        periodMode === 'month' ? String(periodMonth0 + 1).padStart(2, '0') : '01'
+      );
       setFeedback({
         type: 'success',
-        text: `${onlyNew.length} nova(s) data(s) adicionada(s) à escala "${selectedSchedule.name}".`,
+        text:
+          plan.length > 1
+            ? `${periodTitle} criado com sucesso: ${totalNew} nova(s) data(s) adicionada(s) em ${plan.length} escala(s). Selecione o mês desejado para visualizar.`
+            : `${periodTitle} criado com sucesso: ${totalNew} nova(s) data(s) adicionada(s) à escala "${selectedSchedule.name}".`,
       });
     } catch (err) {
       handleActionError(err);
@@ -1569,8 +1858,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 />
                 <span className="font-semibold text-[#F1F5F3]">
                   {googleAccessToken
-                    ? 'Planilha Google vinculada (sincronização ativa ao publicar)'
-                    : 'Planilha Google de backup'}
+                    ? 'Planilha vinculada conectada (alterações e férias sincronizam direto)'
+                    : 'Planilha vinculada (SV, Folgas e Férias)'}
                 </span>
                 <a
                   href={BACKUP_SPREADSHEET_URL}
@@ -1584,6 +1873,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={Boolean(busyMessage)}
+                  onClick={() => setShowSpreadsheetImportModal(true)}
+                  className="btl-btn btl-btn-gold min-h-[36px] px-3 py-1.5 text-xs"
+                >
+                  <CloudDownload className="w-3.5 h-3.5" />
+                  <span>Importar Nov/Dez 2026</span>
+                </button>
                 {googleAccessToken ? (
                   <button
                     type="button"
@@ -1603,7 +1901,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   >
                     <GoogleMiniIcon className="w-4 h-4 shrink-0" />
                     <span>
-                      {connectingGoogleSheets ? 'Conectando...' : 'Conectar Google Sheets'}
+                      {connectingGoogleSheets ? 'Conectando...' : 'Conectar Google Planilhas'}
                     </span>
                   </button>
                 )}
@@ -2001,6 +2299,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               isAdmin
               onSaveDayScale={handleSaveMatrixDayScale}
               onSavePersonScaleMode={handleSaveMatrixPersonScaleMode}
+              onSavePersonBlockedPeriods={handleSaveMatrixPersonBlockedPeriods}
             />
           </motion.div>
         )}
@@ -2181,30 +2480,171 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
 
-              <div className="p-5 overflow-y-auto flex-1 divide-y divide-[#1C2521]">
-                {pendingDiffs.map((diff, i) => (
-                  <div
-                    key={`${diff.date}-${diff.fieldLabel}-${i}`}
-                    className="py-3 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm"
-                  >
-                    <div>
-                      <span className="font-mono text-xs font-semibold text-[#DFBE78] tabular-nums">
-                        {formatShortDatePt(diff.date)}
-                      </span>
-                      <span className="mx-2 text-[#4B5A53]">·</span>
-                      <span className="text-xs font-medium text-[#A4B3AB]">{diff.fieldLabel}</span>
+              <div className="p-5 overflow-y-auto flex-1 space-y-5">
+                <div className="divide-y divide-[#1C2521]">
+                  {pendingDiffs.map((diff, i) => (
+                    <div
+                      key={`${diff.date}-${diff.fieldLabel}-${i}`}
+                      className="py-3 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm"
+                    >
+                      <div>
+                        <span className="font-mono text-xs font-semibold text-[#DFBE78] tabular-nums">
+                          {formatShortDatePt(diff.date)}
+                        </span>
+                        <span className="mx-2 text-[#4B5A53]">·</span>
+                        <span className="text-xs font-medium text-[#A4B3AB]">
+                          {diff.fieldLabel}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 text-xs sm:text-sm">
+                        <span className="text-[#FCA5A5] line-through">
+                          {formatDiffDisplayValue(diff.before)}
+                        </span>
+                        <span className="text-[#4B5A53]">→</span>
+                        <span className="font-semibold text-[#8CC4A7]">
+                          {formatDiffDisplayValue(diff.after)}
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 text-xs sm:text-sm">
-                      <span className="text-[#FCA5A5] line-through">
-                        {formatDiffDisplayValue(diff.before)}
-                      </span>
-                      <span className="text-[#4B5A53]">→</span>
-                      <span className="font-semibold text-[#8CC4A7]">
-                        {formatDiffDisplayValue(diff.after)}
-                      </span>
+                  ))}
+                </div>
+
+                {/* Mandatory review & seniority confirmation for any newly typed unregistered military names */}
+                {pendingPublishNewSoldiers.length > 0 && (
+                  <div className="rounded-xl border border-[#C8A45D]/40 bg-[#1B1710] p-4 space-y-3">
+                    <div className="space-y-1">
+                      <p className="text-xs font-bold text-[#DFBE78]">
+                        {pendingPublishNewSoldiers.length} novo(s) militar(es) digitado(s) na escala ainda não cadastrado(s) no efetivo
+                      </p>
+                      <p className="text-[11px] text-[#C8D4CD] leading-relaxed">
+                        Confirme ou ajuste o nome completo, o nome de guerra e a antiguidade antes de cadastrar no efetivo.
+                      </p>
                     </div>
+
+                    <div className="space-y-2.5">
+                      {pendingPublishNewSoldiers.map((item, idx) => (
+                        <div
+                          key={item.key}
+                          className={`rounded-lg border p-2.5 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center ${
+                            item.include
+                              ? 'border-[#2A3730] bg-[#111614]'
+                              : 'border-[#1C2521] bg-[#0D1210] opacity-60'
+                          }`}
+                        >
+                          <label className="sm:col-span-1 flex items-center justify-center cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={item.include}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setPendingPublishNewSoldiers((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, include: checked } : row
+                                  )
+                                );
+                              }}
+                              title="Cadastrar este militar no efetivo"
+                              className="accent-[#8CC4A7]"
+                            />
+                          </label>
+                          <select
+                            value={item.rank}
+                            disabled={!item.include}
+                            onChange={(e) => {
+                              const nextRank = e.target.value;
+                              const nextOrd = computeSeniorityOrderForPlacement(
+                                'bottom',
+                                '',
+                                nextRank,
+                                personnel
+                              ).seniorityOrder;
+                              setPendingPublishNewSoldiers((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx
+                                    ? {
+                                        ...row,
+                                        rank: nextRank,
+                                        seniorityOrder: String(nextOrd),
+                                      }
+                                    : row
+                                )
+                              );
+                            }}
+                            className="sm:col-span-2 btl-input px-2 py-1 text-xs"
+                          >
+                            <option value="">Grad.</option>
+                            {MILITARY_RANKS.map((r) => (
+                              <option key={r} value={r}>
+                                {r}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="text"
+                            disabled={!item.include}
+                            value={item.fullName}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setPendingPublishNewSoldiers((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, fullName: v } : row))
+                              );
+                            }}
+                            placeholder="Nome completo"
+                            className="sm:col-span-4 btl-input px-2 py-1 text-xs"
+                          />
+                          <input
+                            type="text"
+                            disabled={!item.include}
+                            value={item.warName}
+                            onChange={(e) => {
+                              const v = e.target.value.toUpperCase();
+                              setPendingPublishNewSoldiers((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, warName: v } : row))
+                              );
+                            }}
+                            placeholder="NOME DE GUERRA"
+                            className="sm:col-span-3 btl-input px-2 py-1 text-xs uppercase font-semibold text-[#DFBE78]"
+                          />
+                          <input
+                            type="number"
+                            step="any"
+                            min="0.001"
+                            max="99999"
+                            disabled={!item.include}
+                            value={item.seniorityOrder}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setPendingPublishNewSoldiers((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, seniorityOrder: v } : row
+                                )
+                              );
+                            }}
+                            title="Antiguidade (#)"
+                            placeholder="Ant. #"
+                            className="sm:col-span-2 btl-input px-2 py-1 text-xs font-mono text-center"
+                          />
+                        </div>
+                      ))}
+                    </div>
+
+                    {pendingPublishNewSoldiers.some((s) => s.include) && (
+                      <label className="flex items-start gap-2.5 text-xs text-[#F1F5F3] cursor-pointer select-none pt-1">
+                        <input
+                          type="checkbox"
+                          checked={publishNewSoldiersConfirmed}
+                          onChange={(e) => setPublishNewSoldiersConfirmed(e.target.checked)}
+                          className="mt-0.5 accent-[#DFBE78]"
+                        />
+                        <span>
+                          Confirmo que o <strong>nome completo</strong>, o{' '}
+                          <strong>nome de guerra</strong> e a <strong>antiguidade</strong> dos novos
+                          militares marcados acima estão corretos.
+                        </span>
+                      </label>
+                    )}
                   </div>
-                ))}
+                )}
               </div>
 
               {/* Explicit Google Sheets Sync Confirmation Block */}
@@ -2263,9 +2703,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={Boolean(busyMessage)}
+                  disabled={
+                    Boolean(busyMessage) ||
+                    (pendingPublishNewSoldiers.some((s) => s.include) &&
+                      !publishNewSoldiersConfirmed)
+                  }
                   onClick={() => void handleCommitDraftChanges()}
-                  className="btl-btn btl-btn-primary text-sm px-5"
+                  className="btl-btn btl-btn-primary text-sm px-5 disabled:opacity-50"
                 >
                   <Save className="w-4 h-4" />
                   <span>{busyMessage ? 'Publicando...' : 'Confirmar e publicar'}</span>
@@ -2276,7 +2720,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         )}
       </AnimatePresence>
 
-      {/* CREATE NEW PERIOD MODAL */}
+      {/* CREATE NEW PERIOD MODAL (Calendar-Connected: Full Year or Specific Month + Year) */}
       <AnimatePresence>
         {showPeriodModal && selectedSchedule && (
           <motion.div
@@ -2294,12 +2738,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               exit={{ opacity: 0, scale: 0.98, y: 4 }}
               transition={SPRING_MODAL}
               onSubmit={handleCreatePeriod}
-              className="w-full max-w-md btl-modal overflow-hidden"
+              className="w-full max-w-lg btl-modal overflow-hidden"
             >
               <div className="px-6 py-4 bg-[#161D1A] border-b border-[#1F2924] flex items-center justify-between">
-                <h3 className="font-display text-base font-semibold text-[#F1F5F3]">
-                  Criar Novo Período
-                </h3>
+                <div>
+                  <h3 className="font-display text-base font-semibold text-[#F1F5F3]">
+                    Criar Novo Período
+                  </h3>
+                  <p className="text-[11px] text-[#A4B3AB] mt-0.5">
+                    Conectado ao calendário oficial (anos bissextos, dias da semana e feriados nacionais)
+                  </p>
+                </div>
                 <button
                   type="button"
                   onClick={() => setShowPeriodModal(false)}
@@ -2310,32 +2759,135 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <div className="p-6 space-y-4">
-                <p className="text-xs text-[#A4B3AB] leading-relaxed">
-                  As novas datas serão adicionadas à escala{' '}
-                  <strong className="text-[#DFBE78]">{selectedSchedule.name}</strong> sem sobrescrever dias já existentes. Sábados e domingos já vêm marcados como escala vermelha.
-                </p>
+                {/* Mode toggle: Full Year vs Specific Month */}
+                <div className="space-y-1.5">
+                  <span className="text-xs font-semibold text-[#C8D4CD]">Tipo de período</span>
+                  <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#0D1210] border border-[#1F2924]">
+                    <button
+                      type="button"
+                      onClick={() => setPeriodMode('year')}
+                      className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        periodMode === 'year'
+                          ? 'bg-[#24533C] text-[#F1F5F3] border border-[#356D51]'
+                          : 'text-[#A4B3AB] hover:text-[#F1F5F3]'
+                      }`}
+                    >
+                      Ano inteiro (12 meses)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPeriodMode('month')}
+                      className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        periodMode === 'month'
+                          ? 'bg-[#24533C] text-[#F1F5F3] border border-[#356D51]'
+                          : 'text-[#A4B3AB] hover:text-[#F1F5F3]'
+                      }`}
+                    >
+                      Mês específico
+                    </button>
+                  </div>
+                </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                {/* Year & optional Month selectors */}
+                <div className={`grid gap-3 ${periodMode === 'month' ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                  {periodMode === 'month' && (
+                    <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
+                      <span>Mês</span>
+                      <select
+                        value={periodMonth0}
+                        onChange={(e) => setPeriodMonth0(Number(e.target.value))}
+                        className="btl-input px-3 py-2 text-sm"
+                      >
+                        {MONTH_NAMES_PT_FULL.map((name, idx) => (
+                          <option key={name} value={idx}>
+                            {name} ({getDaysInMonth(periodYear, idx)} dias)
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
                   <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                    <span>Data inicial</span>
-                    <input
-                      type="date"
-                      required
-                      value={periodStart}
-                      onChange={(e) => setPeriodStart(e.target.value)}
-                      className="btl-input px-3 py-2 font-mono"
-                    />
+                    <span>Ano</span>
+                    <select
+                      value={periodYear}
+                      onChange={(e) => setPeriodYear(Number(e.target.value))}
+                      className="btl-input px-3 py-2 text-sm font-mono"
+                    >
+                      {[2025, 2026, 2027, 2028, 2029, 2030, 2031, 2032].map((yr) => (
+                        <option key={yr} value={yr}>
+                          {yr} ({getDaysInYear(yr)} dias{isLeapYear(yr) ? ' · Bissexto' : ''})
+                        </option>
+                      ))}
+                    </select>
                   </label>
-                  <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                    <span>Data final</span>
-                    <input
-                      type="date"
-                      required
-                      value={periodEnd}
-                      onChange={(e) => setPeriodEnd(e.target.value)}
-                      className="btl-input px-3 py-2 font-mono"
-                    />
-                  </label>
+                </div>
+
+                {/* Target scope: current schedule or all schedules */}
+                <div className="space-y-1.5">
+                  <span className="text-xs font-semibold text-[#C8D4CD]">Aplicar em</span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPeriodTargetScope('current')}
+                      className={`text-left p-3 rounded-xl border text-xs transition-colors cursor-pointer ${
+                        periodTargetScope === 'current'
+                          ? 'bg-[#161D1A] border-[#C8A45D] text-[#F1F5F3]'
+                          : 'bg-[#0D1210] border-[#1F2924] text-[#A4B3AB] hover:border-[#2B3731]'
+                      }`}
+                    >
+                      <div className="font-semibold">Somente escala atual</div>
+                      <div className="text-[11px] text-[#DFBE78] truncate mt-0.5">
+                        {selectedSchedule.name}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPeriodTargetScope('all')}
+                      className={`text-left p-3 rounded-xl border text-xs transition-colors cursor-pointer ${
+                        periodTargetScope === 'all'
+                          ? 'bg-[#161D1A] border-[#C8A45D] text-[#F1F5F3]'
+                          : 'bg-[#0D1210] border-[#1F2924] text-[#A4B3AB] hover:border-[#2B3731]'
+                      }`}
+                    >
+                      <div className="font-semibold">Todas as escalas</div>
+                      <div className="text-[11px] text-[#8CC4A7] mt-0.5">
+                        {schedules.length} escala(s) do batalhão
+                      </div>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live calendar verification box */}
+                <div className="rounded-xl border border-[#24322B] bg-[#0D1210] p-3.5 space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#F1F5F3]">
+                      {periodPreview.rangeLabel}
+                    </span>
+                    {periodPreview.isLeap && (
+                      <span className="px-2 py-0.5 rounded bg-[#272013] border border-[#C8A45D]/40 text-[10px] font-semibold text-[#DFBE78]">
+                        Bissexto
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-[#A4B3AB] leading-relaxed">
+                    {periodPreview.totalNewAcrossTargets > 0 ? (
+                      <>
+                        Serão criadas{' '}
+                        <strong className="text-[#8CC4A7]">
+                          {periodPreview.totalNewAcrossTargets} nova(s) data(s)
+                        </strong>
+                        {periodPreview.totalExistingAcrossTargets > 0
+                          ? ` (${periodPreview.totalExistingAcrossTargets} dia(s) já existente(s) serão preservados sem alterações)`
+                          : ''}
+                        . Sábados, domingos e feriados nacionais já vêm marcados como escala vermelha.
+                      </>
+                    ) : (
+                      <span className="text-[#DFBE78]">
+                        Todas as datas desse período já estão cadastradas.
+                      </span>
+                    )}
+                  </p>
                 </div>
               </div>
 
@@ -2349,10 +2901,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={Boolean(busyMessage)}
-                  className="btl-btn btl-btn-primary text-sm"
+                  disabled={Boolean(busyMessage) || periodPreview.totalNewAcrossTargets === 0}
+                  className="btl-btn btl-btn-primary text-sm disabled:opacity-50"
                 >
-                  Gerar datas
+                  {busyMessage
+                    ? 'Gerando...'
+                    : periodMode === 'year'
+                    ? `Gerar ano ${periodYear}`
+                    : `Gerar ${MONTH_NAMES_PT_FULL[periodMonth0]}/${periodYear}`}
                 </button>
               </div>
             </motion.form>
@@ -2957,6 +3513,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         activeMonth0={filterMonth !== 'all' ? Number(filterMonth) - 1 : undefined}
         onSaveDayScale={handleSaveMatrixDayScale}
         onSavePersonScaleMode={handleSaveMatrixPersonScaleMode}
+        onSavePersonBlockedPeriods={handleSaveMatrixPersonBlockedPeriods}
       />
 
       {/* GUEs Monthly Schedule Document Import Modal */}
@@ -2990,6 +3547,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           });
         }}
         onActionError={handleActionError}
+      />
+
+      {/* Nov/Dec 2026 Spreadsheet Import Modal (SV, Folgas & Férias em preto) */}
+      <SpreadsheetNovDecImportModal
+        isOpen={showSpreadsheetImportModal}
+        onClose={() => setShowSpreadsheetImportModal(false)}
+        adminToken={adminToken}
+        isCloudSynced={isCloudSynced}
+        googleAccessToken={googleAccessToken}
+        onConnectGoogle={handleConnectGoogleSheets}
+        onGoogleTokenExpired={() => setGoogleAccessToken(null)}
+        schedules={schedules}
+        entriesBySchedule={entriesBySchedule}
+        personnel={personnel}
+        calendarDays={calendarDays}
+        onImported={({ dutiesApplied, vacationsApplied, folgasApplied }) => {
+          setFilterDateFrom('');
+          setFilterDateTo('');
+          setFilterYear('2026');
+          setFilterMonth('11');
+          setFeedback({
+            type: 'success',
+            text: `Importação Nov/Dez 2026 concluída: ${dutiesApplied} serviço(s), ${folgasApplied} folga(s) inicial(is) e ${vacationsApplied} período(s) de férias (em preto) aplicados no sistema.`,
+          });
+        }}
+        onActionError={handleActionError}
+      />
+
+      {/* Mandatory Confirmation + Seniority Modal for Quick-Creating Personnel from Schedule Cells */}
+      <ConfirmNewPersonnelModal
+        isOpen={Boolean(pendingQuickCreate)}
+        initialData={pendingQuickCreate?.initial ?? null}
+        personnel={personnel}
+        busy={quickCreateBusy}
+        onCancel={handleCancelQuickCreate}
+        onConfirm={(payload) => void handleConfirmQuickCreate(payload)}
       />
 
       {/* Subtle Bottom Action Bar to Exit Admin */}

@@ -1,9 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Briefcase, MapPin, Pencil, Plus, Trash2, Users, X } from 'lucide-react';
-import { formatShortDatePt } from '../data/initialSchedules';
+import { Briefcase, Pencil, Plus, Trash2, Users, X } from 'lucide-react';
+import { getTodayIsoLocal } from '../data/initialSchedules';
 import { getRestoredSlice, registerSnapshotProvider } from '../lib/autoUpdate';
-import { formatPersonnelDisplay, parseMilitaryInput } from '../lib/matrixEngine';
+import {
+  comparePersonnelBySeniority,
+  formatPersonnelDisplay,
+  parseMilitaryInput,
+} from '../lib/matrixEngine';
 import { SPRING_MODAL, TRANSITION_MICRO } from '../lib/motion';
 import {
   createMission,
@@ -16,6 +20,10 @@ import {
   type MissionRecord,
   type PersonnelProfile,
 } from '../types/schedule';
+import {
+  ConfirmNewPersonnelModal,
+  type ConfirmedNewPersonnelPayload,
+} from './ConfirmNewPersonnelModal';
 import { PersonnelAutocompleteInput } from './PersonnelAutocompleteInput';
 
 interface AdminMissionsLeavesTabProps {
@@ -44,9 +52,6 @@ export const AdminMissionsLeavesTab: React.FC<AdminMissionsLeavesTabProps> = ({
           mode: 'create' | 'edit';
           original?: MissionRecord;
           title: string;
-          location: string;
-          startDate: string;
-          endDate: string;
           personnelIds: string[];
           notes: string;
         } | null;
@@ -55,14 +60,11 @@ export const AdminMissionsLeavesTab: React.FC<AdminMissionsLeavesTabProps> = ({
     []
   );
 
-  // Mission modal state
+  // Simplified Mission modal state: only title, optional description (notes), and assigned personnel
   const [editingMission, setEditingMission] = useState<{
     mode: 'create' | 'edit';
     original?: MissionRecord;
     title: string;
-    location: string;
-    startDate: string;
-    endDate: string;
     personnelIds: string[];
     notes: string;
   } | null>(restoredMissions?.editingMission ?? null);
@@ -70,12 +72,18 @@ export const AdminMissionsLeavesTab: React.FC<AdminMissionsLeavesTabProps> = ({
     restoredMissions?.missionPersonQuery ?? ''
   );
 
+  // Confirmation modal before creating a new soldier from mission autocomplete
+  const [pendingQuickCreate, setPendingQuickCreate] = useState<{
+    initial: { fullName: string; warName: string; rank: string; company?: string };
+    resolve: (profile: PersonnelProfile | null) => void;
+  } | null>(null);
+
   const missionsSnapshotRef = useRef({ editingMission, missionPersonQuery });
   missionsSnapshotRef.current = { editingMission, missionPersonQuery };
 
   useEffect(() => registerSnapshotProvider('missions', () => missionsSnapshotRef.current), []);
 
-  // Confirmation modal
+  // Delete confirmation modal
   const [confirmDelete, setConfirmDelete] = useState<{
     title: string;
     description: string;
@@ -87,24 +95,36 @@ export const AdminMissionsLeavesTab: React.FC<AdminMissionsLeavesTabProps> = ({
     [personnel]
   );
 
-  const handleQuickCreatePerson = async (rawInput: string): Promise<PersonnelProfile | null> => {
+  const handleQuickCreatePerson = (rawInput: string): Promise<PersonnelProfile | null> => {
     const parsed = parseMilitaryInput(rawInput);
-    if (!parsed) return null;
-    try {
-      const res = await createPersonnelProfile(
-        adminToken,
-        {
+    if (!parsed) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      setPendingQuickCreate({
+        initial: {
           fullName: parsed.fullName,
           warName: parsed.warName,
           rank: parsed.rank,
           company: '',
         },
-        personnel
-      );
-      return res.profile;
+        resolve,
+      });
+    });
+  };
+
+  const handleConfirmQuickCreate = async (payload: ConfirmedNewPersonnelPayload) => {
+    if (!pendingQuickCreate) return;
+    const { resolve } = pendingQuickCreate;
+    setBusyMessage('Cadastrando militar...');
+    try {
+      const res = await createPersonnelProfile(adminToken, payload, personnel);
+      setPendingQuickCreate(null);
+      resolve(res.profile);
     } catch (err) {
       onActionError(err);
-      return null;
+      setPendingQuickCreate(null);
+      resolve(null);
+    } finally {
+      setBusyMessage('');
     }
   };
 
@@ -116,32 +136,33 @@ export const AdminMissionsLeavesTab: React.FC<AdminMissionsLeavesTabProps> = ({
       editingMission.mode === 'create' ? 'Cadastrando missão...' : 'Atualizando missão...'
     );
     setFeedback(null);
+    const fallbackDate = getTodayIsoLocal();
     try {
       if (editingMission.mode === 'create') {
         await createMission(adminToken, {
           title: editingMission.title,
-          location: editingMission.location,
-          startDate: editingMission.startDate,
-          endDate: editingMission.endDate,
+          location: '',
+          startDate: fallbackDate,
+          endDate: fallbackDate,
           personnelIds: editingMission.personnelIds,
           notes: editingMission.notes,
         });
         setFeedback({
           type: 'success',
-          text: `Missão "${editingMission.title}" cadastrada e refletida automaticamente na Planilha Dinâmica.`,
+          text: `Missão "${editingMission.title}" cadastrada com sucesso.`,
         });
       } else if (editingMission.original) {
         await updateMission(adminToken, editingMission.original, {
           title: editingMission.title,
-          location: editingMission.location,
-          startDate: editingMission.startDate,
-          endDate: editingMission.endDate,
+          location: '',
+          startDate: editingMission.original.startDate || fallbackDate,
+          endDate: editingMission.original.endDate || fallbackDate,
           personnelIds: editingMission.personnelIds,
           notes: editingMission.notes,
         });
         setFeedback({
           type: 'success',
-          text: `Missão "${editingMission.title}" atualizada. Datas e efetivo sincronizados na planilha.`,
+          text: `Missão "${editingMission.title}" atualizada com sucesso.`,
         });
       }
       setEditingMission(null);
@@ -170,9 +191,6 @@ export const AdminMissionsLeavesTab: React.FC<AdminMissionsLeavesTabProps> = ({
             setEditingMission({
               mode: 'create',
               title: '',
-              location: '',
-              startDate: '2026-11-12',
-              endDate: '2026-11-14',
               personnelIds: [],
               notes: '',
             });
@@ -184,108 +202,116 @@ export const AdminMissionsLeavesTab: React.FC<AdminMissionsLeavesTabProps> = ({
         </button>
       </div>
 
-      {/* MISSIONS LIST */}
+      {/* MISSIONS LIST — Only Name, Optional Description, and Assigned Personnel */}
       {missions.length === 0 ? (
         <div className="btl-card p-10 text-center text-sm text-[#A4B3AB]">
           Nenhuma missão cadastrada.
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {missions.map((mission) => (
-            <div
-              key={mission.id}
-              className="btl-home-card p-5 flex flex-col justify-between gap-4"
-            >
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2 text-xs font-mono tabular-nums">
-                  <span className="text-[#DFBE78] font-semibold">
-                    {formatShortDatePt(mission.startDate)} – {formatShortDatePt(mission.endDate)}
-                  </span>
-                  <span className="text-[#A4B3AB] inline-flex items-center gap-1">
-                    <Users className="w-3.5 h-3.5" />
-                    {mission.personnelIds.length}
-                  </span>
-                </div>
+          {missions.map((mission) => {
+            const assignedProfiles = mission.personnelIds
+              .map((pid) => personById.get(pid))
+              .filter((p): p is PersonnelProfile => Boolean(p))
+              .sort(comparePersonnelBySeniority);
+            const fallbackIds = mission.personnelIds.filter((pid) => !personById.has(pid));
+            const description = mission.notes.trim();
 
-                <h3 className="font-display text-base font-semibold text-[#F1F5F3]">
-                  {mission.title}
-                </h3>
-
-                {mission.location && (
-                  <div className="inline-flex items-center gap-1.5 text-xs text-[#A4B3AB]">
-                    <MapPin className="w-3.5 h-3.5 text-[#C8A45D]" />
-                    <span>{mission.location}</span>
+            return (
+              <div
+                key={mission.id}
+                className="btl-home-card p-5 flex flex-col justify-between gap-4"
+              >
+                <div className="space-y-2.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <h3 className="font-display text-base font-semibold text-[#F1F5F3] leading-snug">
+                      {mission.title}
+                    </h3>
+                    <span className="text-xs font-mono tabular-nums text-[#A4B3AB] inline-flex items-center gap-1 shrink-0 pt-0.5">
+                      <Users className="w-3.5 h-3.5 text-[#DFBE78]" />
+                      {mission.personnelIds.length}
+                    </span>
                   </div>
-                )}
 
-                <div className="pt-2.5 border-t border-[#1F2924] flex flex-wrap gap-1.5">
-                  {mission.personnelIds.length === 0 ? (
-                    <span className="text-xs text-[#6E7E76]">Sem militares designados</span>
-                  ) : (
-                    mission.personnelIds.map((pid) => {
-                      const p = personById.get(pid);
-                      return (
-                        <span
-                          key={pid}
-                          className="px-2 py-0.5 rounded-md bg-[#1C1810] border border-[#63512C] text-[11px] font-medium text-[#DFBE78]"
-                        >
-                          {p ? formatPersonnelDisplay(p) : pid}
-                        </span>
-                      );
-                    })
+                  {description && (
+                    <p className="text-xs text-[#C8D4CD] leading-relaxed whitespace-pre-line">
+                      {description}
+                    </p>
                   )}
+
+                  <div className="pt-2.5 border-t border-[#1F2924] flex flex-wrap gap-1.5">
+                    {mission.personnelIds.length === 0 ? (
+                      <span className="text-xs text-[#6E7E76]">Sem militares escalados</span>
+                    ) : (
+                      <>
+                        {assignedProfiles.map((p) => (
+                          <span
+                            key={p.id}
+                            className="px-2 py-0.5 rounded-md bg-[#1C1810] border border-[#63512C] text-[11px] font-medium text-[#DFBE78]"
+                          >
+                            {formatPersonnelDisplay(p)}
+                          </span>
+                        ))}
+                        {fallbackIds.map((pid) => (
+                          <span
+                            key={pid}
+                            className="px-2 py-0.5 rounded-md bg-[#1C1810] border border-[#63512C] text-[11px] font-medium text-[#DFBE78]"
+                          >
+                            {pid}
+                          </span>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-3 border-t border-[#1F2924]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMissionPersonQuery('');
+                      setEditingMission({
+                        mode: 'edit',
+                        original: mission,
+                        title: mission.title,
+                        personnelIds: [...mission.personnelIds],
+                        notes: mission.notes,
+                      });
+                    }}
+                    className="btl-btn btl-btn-secondary min-h-[36px] px-3 py-1 text-xs"
+                  >
+                    <Pencil className="w-3.5 h-3.5 text-[#DFBE78]" />
+                    <span>Editar missão</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setConfirmDelete({
+                        title: 'Excluir missão',
+                        description: `Remover a missão "${mission.title}"?`,
+                        onConfirm: async () => {
+                          await deleteMission(adminToken, mission);
+                          setFeedback({
+                            type: 'success',
+                            text: `Missão "${mission.title}" excluída com sucesso.`,
+                          });
+                        },
+                      })
+                    }
+                    className="btl-btn btl-btn-danger min-h-[36px] px-3 py-1 text-xs"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Excluir</span>
+                  </button>
                 </div>
               </div>
-
-              <div className="flex items-center justify-between gap-2 pt-3 border-t border-[#1F2924]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMissionPersonQuery('');
-                    setEditingMission({
-                      mode: 'edit',
-                      original: mission,
-                      title: mission.title,
-                      location: mission.location,
-                      startDate: mission.startDate,
-                      endDate: mission.endDate,
-                      personnelIds: [...mission.personnelIds],
-                      notes: mission.notes,
-                    });
-                  }}
-                  className="btl-btn btl-btn-secondary min-h-[36px] px-3 py-1 text-xs"
-                >
-                  <Pencil className="w-3.5 h-3.5 text-[#DFBE78]" />
-                  <span>Editar missão</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    setConfirmDelete({
-                      title: 'Excluir missão',
-                      description: `Remover "${mission.title}" (${formatShortDatePt(mission.startDate)} – ${formatShortDatePt(mission.endDate)})? A marcação M será removida da planilha sem afetar outros registros nas mesmas datas.`,
-                      onConfirm: async () => {
-                        await deleteMission(adminToken, mission);
-                        setFeedback({
-                          type: 'success',
-                          text: `Missão "${mission.title}" excluída e planilha atualizada.`,
-                        });
-                      },
-                    })
-                  }
-                  className="btl-btn btl-btn-danger min-h-[36px] px-3 py-1 text-xs"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Excluir</span>
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
-      {/* CREATE / EDIT MISSION MODAL */}
+      {/* CREATE / EDIT MISSION MODAL — Only Title, Optional Description, and Assigned Personnel */}
       <AnimatePresence>
         {editingMission && (
           <motion.div
@@ -319,68 +345,40 @@ export const AdminMissionsLeavesTab: React.FC<AdminMissionsLeavesTabProps> = ({
               </div>
 
               <div className="p-6 overflow-y-auto flex-1 space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                    <span>Nome da missão</span>
-                    <input
-                      type="text"
-                      required
-                      minLength={2}
-                      maxLength={BLUEPRINT_LIMITS.MAX_NAME_LEN}
-                      value={editingMission.title}
-                      onChange={(e) =>
-                        setEditingMission({ ...editingMission, title: e.target.value })
-                      }
-                      placeholder="Ex: Operação Fronteira"
-                      className="btl-input px-3 py-2 font-normal"
-                    />
-                  </label>
-                  <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                    <span>Local (opcional)</span>
-                    <input
-                      type="text"
-                      maxLength={BLUEPRINT_LIMITS.MAX_LOCATION_LEN}
-                      value={editingMission.location}
-                      onChange={(e) =>
-                        setEditingMission({ ...editingMission, location: e.target.value })
-                      }
-                      placeholder="Ex: Campo de Instrução"
-                      className="btl-input px-3 py-2 font-normal"
-                    />
-                  </label>
-                </div>
+                <label className="block space-y-1 text-xs font-semibold text-[#C8D4CD]">
+                  <span>Nome da missão</span>
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={BLUEPRINT_LIMITS.MAX_NAME_LEN}
+                    value={editingMission.title}
+                    onChange={(e) =>
+                      setEditingMission({ ...editingMission, title: e.target.value })
+                    }
+                    placeholder="Ex: Operação Fronteira"
+                    className="btl-input px-3 py-2 font-normal"
+                  />
+                </label>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                    <span>Data inicial</span>
-                    <input
-                      type="date"
-                      required
-                      value={editingMission.startDate}
-                      onChange={(e) =>
-                        setEditingMission({ ...editingMission, startDate: e.target.value })
-                      }
-                      className="btl-input px-3 py-2 font-mono"
-                    />
-                  </label>
-                  <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                    <span>Data final</span>
-                    <input
-                      type="date"
-                      required
-                      value={editingMission.endDate}
-                      onChange={(e) =>
-                        setEditingMission({ ...editingMission, endDate: e.target.value })
-                      }
-                      className="btl-input px-3 py-2 font-mono"
-                    />
-                  </label>
-                </div>
+                <label className="block space-y-1 text-xs font-semibold text-[#C8D4CD]">
+                  <span>Descrição (opcional)</span>
+                  <textarea
+                    rows={3}
+                    maxLength={BLUEPRINT_LIMITS.MAX_NOTES_LEN}
+                    value={editingMission.notes}
+                    onChange={(e) =>
+                      setEditingMission({ ...editingMission, notes: e.target.value })
+                    }
+                    placeholder="Escreva alguma informação adicional, se necessário..."
+                    className="btl-input px-3 py-2 font-normal resize-none"
+                  />
+                </label>
 
-                {/* Multi-select Personnel with Autocomplete + Instant Auto-Registration */}
+                {/* Multi-select Personnel with Autocomplete */}
                 <div className="space-y-2">
                   <label className="block text-xs font-semibold text-[#C8D4CD]">
-                    Militares designados ({editingMission.personnelIds.length})
+                    Militares escalados ({editingMission.personnelIds.length})
                   </label>
                   <PersonnelAutocompleteInput
                     value={missionPersonQuery}
@@ -442,19 +440,6 @@ export const AdminMissionsLeavesTab: React.FC<AdminMissionsLeavesTabProps> = ({
                     </div>
                   )}
                 </div>
-
-                <label className="block space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                  <span>Observações (opcional)</span>
-                  <input
-                    type="text"
-                    maxLength={BLUEPRINT_LIMITS.MAX_NOTES_LEN}
-                    value={editingMission.notes}
-                    onChange={(e) =>
-                      setEditingMission({ ...editingMission, notes: e.target.value })
-                    }
-                    className="btl-input px-3 py-2 font-normal"
-                  />
-                </label>
               </div>
 
               <div className="px-6 py-4 bg-[#0D1210] border-t border-[#1F2924] flex justify-end gap-2.5">
@@ -477,6 +462,19 @@ export const AdminMissionsLeavesTab: React.FC<AdminMissionsLeavesTabProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Confirm New Military Modal when quick-creating from Mission autocomplete */}
+      <ConfirmNewPersonnelModal
+        isOpen={Boolean(pendingQuickCreate)}
+        initialData={pendingQuickCreate?.initial ?? null}
+        personnel={personnel}
+        busy={Boolean(busyMessage)}
+        onCancel={() => {
+          pendingQuickCreate?.resolve(null);
+          setPendingQuickCreate(null);
+        }}
+        onConfirm={(payload) => void handleConfirmQuickCreate(payload)}
+      />
 
       {/* Delete Confirmation Modal */}
       <AnimatePresence>

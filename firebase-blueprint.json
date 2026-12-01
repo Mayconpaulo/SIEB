@@ -145,6 +145,10 @@
         "active": {
           "type": "boolean"
         },
+        "seniorityOrder": {
+          "type": "number",
+          "description": "Ordem de antiguidade do militar (0.001 a 99999; permite posicionamento exato ou intermediário na graduação)."
+        },
         "scaleMode": {
           "type": "string",
           "enum": ["both", "black_only", "red_only", "none"],
@@ -152,7 +156,14 @@
         },
         "blockedPeriods": {
           "type": "array",
-          "description": "Períodos específicos de datas em que o militar não pode concorrer a serviço (até 20 períodos)."
+          "description": "Períodos específicos de datas (férias ou impedimentos) em que o militar não concorre a serviço (até 20 períodos)."
+        },
+        "folgaSeedDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Data base do último serviço anterior ao período importado da planilha para manter a contagem exata de folgas."
         },
         "assignedScheduleIds": {
           "type": "array",

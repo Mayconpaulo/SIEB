@@ -1,9 +1,18 @@
 import React from 'react';
-import { CalendarDays, Home, Lock, LogOut, Search, ShieldCheck, TableProperties } from 'lucide-react';
+import {
+  Briefcase,
+  CalendarDays,
+  Home,
+  Lock,
+  LogOut,
+  Search,
+  ShieldCheck,
+  TableProperties,
+} from 'lucide-react';
 import { motion } from 'motion/react';
 import { SPRING_TAB } from '../lib/motion';
 
-export type AppView = 'home' | 'schedules' | 'matrix' | 'search' | 'admin';
+export type AppView = 'home' | 'schedules' | 'missions' | 'matrix' | 'search' | 'admin';
 
 interface HeaderProps {
   activeView: AppView;
@@ -16,6 +25,7 @@ interface HeaderProps {
 const NAV_ITEMS: { id: Exclude<AppView, 'admin'>; label: string }[] = [
   { id: 'home', label: 'Início' },
   { id: 'schedules', label: 'Escalas' },
+  { id: 'missions', label: 'Missões' },
   { id: 'matrix', label: 'Planilha' },
   { id: 'search', label: 'Buscar Militar' },
 ];
@@ -129,17 +139,18 @@ export const MobileBottomNav: React.FC<{
     action: () => void;
     showActiveSessionDot?: boolean;
   }[] = [
-    { id: 'home', label: 'Início', icon: <Home className="w-[18px] h-[18px]" />, action: () => onNavigate('home') },
-    { id: 'schedules', label: 'Escalas', icon: <CalendarDays className="w-[18px] h-[18px]" />, action: () => onNavigate('schedules') },
-    { id: 'matrix', label: 'Planilha', icon: <TableProperties className="w-[18px] h-[18px]" />, action: () => onNavigate('matrix') },
-    { id: 'search', label: 'Buscar', icon: <Search className="w-[18px] h-[18px]" />, action: () => onNavigate('search') },
+    { id: 'home', label: 'Início', icon: <Home className="w-[17px] h-[17px]" />, action: () => onNavigate('home') },
+    { id: 'schedules', label: 'Escalas', icon: <CalendarDays className="w-[17px] h-[17px]" />, action: () => onNavigate('schedules') },
+    { id: 'missions', label: 'Missões', icon: <Briefcase className="w-[17px] h-[17px]" />, action: () => onNavigate('missions') },
+    { id: 'matrix', label: 'Planilha', icon: <TableProperties className="w-[17px] h-[17px]" />, action: () => onNavigate('matrix') },
+    { id: 'search', label: 'Buscar', icon: <Search className="w-[17px] h-[17px]" />, action: () => onNavigate('search') },
     {
       id: 'admin',
       label: 'Admin',
       icon: isAdminAuthenticated ? (
-        <ShieldCheck className="w-[18px] h-[18px]" />
+        <ShieldCheck className="w-[17px] h-[17px]" />
       ) : (
-        <Lock className="w-[18px] h-[18px]" />
+        <Lock className="w-[17px] h-[17px]" />
       ),
       action: onOpenAdmin,
       showActiveSessionDot: isAdminAuthenticated && activeView !== 'admin',
@@ -151,7 +162,7 @@ export const MobileBottomNav: React.FC<{
       aria-label="Navegação móvel"
       className="md:hidden fixed bottom-0 left-0 right-0 z-30 btl-nav-bar border-t border-[#1F2924] pb-[env(safe-area-inset-bottom)]"
     >
-      <div className="grid grid-cols-5 h-14">
+      <div className="grid grid-cols-6 h-14">
         {items.map((item) => {
           const isActive = activeView === item.id;
           return (
@@ -159,7 +170,7 @@ export const MobileBottomNav: React.FC<{
               key={item.id}
               type="button"
               onClick={item.action}
-              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[44px] transition-colors cursor-pointer ${
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[44px] px-0.5 transition-colors cursor-pointer ${
                 isActive
                   ? 'text-[#DFBE78] font-semibold'
                   : item.showActiveSessionDot
@@ -171,11 +182,11 @@ export const MobileBottomNav: React.FC<{
                 <motion.span
                   layoutId="btl-mobile-nav-indicator"
                   transition={SPRING_TAB}
-                  className="absolute top-0 left-3.5 right-3.5 h-[2px] bg-[#C8A45D]"
+                  className="absolute top-0 left-2 right-2 h-[2px] bg-[#C8A45D]"
                 />
               )}
               {item.icon}
-              <span className="text-[11px] leading-tight whitespace-nowrap">{item.label}</span>
+              <span className="text-[10px] leading-tight whitespace-nowrap">{item.label}</span>
             </button>
           );
         })}

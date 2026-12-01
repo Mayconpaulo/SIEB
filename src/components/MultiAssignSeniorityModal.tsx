@@ -507,10 +507,19 @@ export const MultiAssignSeniorityModal: React.FC<MultiAssignSeniorityModalProps>
 
                             <div className="text-right shrink-0 max-w-[195px]">
                               {rest && !rest.eligibleForScale ? (
-                                <span className="inline-flex items-center gap-1 text-[10px] text-[#FCA5A5]">
-                                  <Ban className="w-3 h-3 shrink-0" />
-                                  <span>Não concorre</span>
-                                </span>
+                                rest.isOnVacation ? (
+                                  <span
+                                    title={rest.ineligibleReason || 'Em férias'}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#050606] border border-[#3B4741] text-[10px] font-mono font-bold text-[#F1F5F3]"
+                                  >
+                                    <span>FÉRIAS</span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 text-[10px] text-[#FCA5A5]">
+                                    <Ban className="w-3 h-3 shrink-0" />
+                                    <span>{rest.ineligibleReason || 'Não concorre'}</span>
+                                  </span>
+                                )
                               ) : rest && rest.busyOnTargetDate ? (
                                 <span className="text-[10px] text-[#DFBE78]">
                                   {rest.busyReason}

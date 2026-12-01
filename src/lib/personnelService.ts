@@ -17,6 +17,8 @@ import { BATTALION_PERSONNEL, lookupOfficialSeniorityOrder } from '../data/batta
 import {
   BLUEPRINT_LIMITS,
   SCALE_MODE_LABELS,
+  type BlockedPeriod,
+  type BlockedPeriodScope,
   type CalendarDayOverride,
   type ImportPreviewItem,
   type MissionRecord,
@@ -63,6 +65,63 @@ function sanitizeAssignedScheduleIds(raw: unknown): string[] {
     if (unique.size >= BLUEPRINT_LIMITS.MAX_ASSIGNED_SCHEDULES) break;
   }
   return Array.from(unique);
+}
+
+function sanitizeSeniorityOrder(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  const clamped = Math.min(99999, Math.max(0.001, Math.round(raw * 1000) / 1000));
+  return clamped;
+}
+
+export function sanitizeBlockedPeriods(raw: unknown): BlockedPeriod[] {
+  if (!Array.isArray(raw)) return [];
+  const results: BlockedPeriod[] = [];
+  for (let i = 0; i < raw.length && results.length < 20; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const startDate = typeof obj.startDate === 'string' ? obj.startDate.trim() : '';
+    const endDate = typeof obj.endDate === 'string' ? obj.endDate.trim() : '';
+    if (
+      !BLUEPRINT_LIMITS.DATE_REGEX.test(startDate) ||
+      !BLUEPRINT_LIMITS.DATE_REGEX.test(endDate) ||
+      endDate < startDate
+    ) {
+      continue;
+    }
+    const rawScope = obj.scope;
+    const scope: BlockedPeriodScope =
+      rawScope === 'black' || rawScope === 'red' ? rawScope : 'all';
+    const rawReason = typeof obj.reason === 'string' ? obj.reason.trim() : '';
+    const type: 'vacation' | 'blocked' =
+      obj.type === 'vacation' || /ferias/i.test(rawReason.normalize('NFD').replace(/[\u0300-\u036f]/g, ''))
+        ? 'vacation'
+        : 'blocked';
+    const reason = (rawReason || (type === 'vacation' ? 'Férias' : 'Indisponível')).slice(
+      0,
+      BLUEPRINT_LIMITS.MAX_REASON_LEN
+    );
+    const id =
+      typeof obj.id === 'string' && obj.id.trim().length > 0
+        ? obj.id.trim().slice(0, 64)
+        : `bp_${startDate}_${endDate}_${i}`;
+    results.push({
+      id,
+      startDate,
+      endDate,
+      scope,
+      reason,
+      type,
+    });
+  }
+  results.sort((a, b) => a.startDate.localeCompare(b.startDate));
+  return results;
+}
+
+function sanitizeFolgaSeedDate(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim();
+  return BLUEPRINT_LIMITS.DATE_REGEX.test(clean) ? clean : undefined;
 }
 
 /**
@@ -312,6 +371,9 @@ export function subscribeToPersonnel(
             ? rawMode
             : 'both';
         const assignedScheduleIds = sanitizeAssignedScheduleIds(d.assignedScheduleIds);
+        const seniorityOrder = sanitizeSeniorityOrder(d.seniorityOrder);
+        const blockedPeriods = sanitizeBlockedPeriods(d.blockedPeriods);
+        const folgaSeedDate = sanitizeFolgaSeedDate(d.folgaSeedDate);
         return {
           id: snap.id,
           fullName: String(d.fullName ?? ''),
@@ -320,7 +382,10 @@ export function subscribeToPersonnel(
           company: String(d.company ?? ''),
           normalizedKey: String(d.normalizedKey ?? ''),
           active: Boolean(d.active),
+          ...(seniorityOrder !== undefined ? { seniorityOrder } : {}),
           scaleMode,
+          ...(blockedPeriods.length > 0 ? { blockedPeriods } : {}),
+          ...(folgaSeedDate ? { folgaSeedDate } : {}),
           ...(assignedScheduleIds.length > 0 ? { assignedScheduleIds } : {}),
           createdAt: formatTimestamp(d.createdAt),
           updatedAt: formatTimestamp(d.updatedAt),
@@ -486,7 +551,9 @@ export async function createPersonnelProfile(
     warName: string;
     rank: string;
     company: string;
+    seniorityOrder?: number;
     scaleMode?: PersonnelScaleMode;
+    blockedPeriods?: BlockedPeriod[];
     assignedScheduleIds?: string[];
   },
   existingPersonnel: PersonnelProfile[]
@@ -497,7 +564,9 @@ export async function createPersonnelProfile(
   const warName = (input.warName.trim() || fullName).toUpperCase().slice(0, BLUEPRINT_LIMITS.MAX_WAR_NAME_LEN);
   const rank = normalizeRankLabel(input.rank).slice(0, BLUEPRINT_LIMITS.MAX_RANK_LEN);
   const company = input.company.trim().slice(0, BLUEPRINT_LIMITS.MAX_COMPANY_LEN);
+  const seniorityOrder = sanitizeSeniorityOrder(input.seniorityOrder);
   const scaleMode: PersonnelScaleMode = input.scaleMode ?? 'both';
+  const blockedPeriods = sanitizeBlockedPeriods(input.blockedPeriods);
   const assignedScheduleIds = sanitizeAssignedScheduleIds(input.assignedScheduleIds);
 
   if (fullName.length < 2 || warName.length < 2) {
@@ -526,7 +595,9 @@ export async function createPersonnelProfile(
       company,
       normalizedKey,
       active: true,
+      ...(seniorityOrder !== undefined ? { seniorityOrder } : {}),
       scaleMode,
+      ...(blockedPeriods.length > 0 ? { blockedPeriods } : {}),
       ...(assignedScheduleIds.length > 0 ? { assignedScheduleIds } : {}),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -540,7 +611,9 @@ export async function createPersonnelProfile(
         0,
         BLUEPRINT_LIMITS.MAX_SUMMARY_LEN
       ),
-      details: `Nome completo: ${fullName}${company ? ` · Companhia: ${company}` : ''} · Escala: ${SCALE_MODE_LABELS[scaleMode]}`.slice(
+      details: `Nome completo: ${fullName}${company ? ` · Companhia: ${company}` : ''}${
+        seniorityOrder !== undefined ? ` · Antiguidade: #${seniorityOrder}` : ''
+      } · Escala: ${SCALE_MODE_LABELS[scaleMode]}`.slice(
         0,
         BLUEPRINT_LIMITS.MAX_DETAILS_LEN
       ),
@@ -560,7 +633,9 @@ export async function createPersonnelProfile(
         company,
         normalizedKey,
         active: true,
+        ...(seniorityOrder !== undefined ? { seniorityOrder } : {}),
         scaleMode,
+        ...(blockedPeriods.length > 0 ? { blockedPeriods } : {}),
         ...(assignedScheduleIds.length > 0 ? { assignedScheduleIds } : {}),
       },
     };
@@ -658,7 +733,9 @@ export async function updatePersonnelProfile(
     warName: string;
     rank: string;
     company: string;
+    seniorityOrder?: number;
     scaleMode?: PersonnelScaleMode;
+    blockedPeriods?: BlockedPeriod[];
     assignedScheduleIds?: string[];
   }
 ): Promise<void> {
@@ -668,7 +745,15 @@ export async function updatePersonnelProfile(
   const warName = (patch.warName.trim() || fullName).toUpperCase().slice(0, BLUEPRINT_LIMITS.MAX_WAR_NAME_LEN);
   const rank = normalizeRankLabel(patch.rank).slice(0, BLUEPRINT_LIMITS.MAX_RANK_LEN);
   const company = patch.company.trim().slice(0, BLUEPRINT_LIMITS.MAX_COMPANY_LEN);
+  const seniorityOrder =
+    patch.seniorityOrder !== undefined
+      ? sanitizeSeniorityOrder(patch.seniorityOrder)
+      : sanitizeSeniorityOrder(person.seniorityOrder);
   const scaleMode: PersonnelScaleMode = patch.scaleMode ?? person.scaleMode ?? 'both';
+  const hasBlockedPatch = patch.blockedPeriods !== undefined;
+  const blockedPeriods = hasBlockedPatch
+    ? sanitizeBlockedPeriods(patch.blockedPeriods)
+    : sanitizeBlockedPeriods(person.blockedPeriods);
   const hasSchedulePatch = patch.assignedScheduleIds !== undefined;
   const assignedScheduleIds = hasSchedulePatch
     ? sanitizeAssignedScheduleIds(patch.assignedScheduleIds)
@@ -693,7 +778,9 @@ export async function updatePersonnelProfile(
         rank,
         company,
         normalizedKey,
+        ...(seniorityOrder !== undefined ? { seniorityOrder } : {}),
         scaleMode,
+        ...(hasBlockedPatch ? { blockedPeriods } : {}),
         ...(hasSchedulePatch ? { assignedScheduleIds } : {}),
         updatedAt: serverTimestamp(),
       });
@@ -706,7 +793,9 @@ export async function updatePersonnelProfile(
         company,
         normalizedKey,
         active: person.active,
+        ...(seniorityOrder !== undefined ? { seniorityOrder } : {}),
         scaleMode,
+        ...(blockedPeriods.length > 0 ? { blockedPeriods } : {}),
         ...(assignedScheduleIds.length > 0 ? { assignedScheduleIds } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -724,7 +813,9 @@ export async function updatePersonnelProfile(
         0,
         BLUEPRINT_LIMITS.MAX_SUMMARY_LEN
       ),
-      details: `Anterior: ${person.rank ? `${person.rank} ` : ''}${person.warName} (${person.company || 'Sem Cia'}) → Novo: ${rank ? `${rank} ` : ''}${warName} (${company || 'Sem Cia'}) · Escala: ${SCALE_MODE_LABELS[scaleMode]}${scheduleDetail}`.slice(
+      details: `Anterior: ${person.rank ? `${person.rank} ` : ''}${person.warName} (${person.company || 'Sem Cia'}) → Novo: ${rank ? `${rank} ` : ''}${warName} (${company || 'Sem Cia'})${
+        seniorityOrder !== undefined ? ` · Ant.: #${seniorityOrder}` : ''
+      } · Escala: ${SCALE_MODE_LABELS[scaleMode]}${scheduleDetail}`.slice(
         0,
         BLUEPRINT_LIMITS.MAX_DETAILS_LEN
       ),
@@ -763,6 +854,7 @@ export async function updatePersonnelScaleMode(
         normalizedKey: person.normalizedKey.slice(0, BLUEPRINT_LIMITS.MAX_NORMALIZED_KEY_LEN),
         active: person.active,
         scaleMode,
+        ...(person.blockedPeriods?.length ? { blockedPeriods: sanitizeBlockedPeriods(person.blockedPeriods) } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -785,6 +877,145 @@ export async function updatePersonnelScaleMode(
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `personnel/${person.id}`);
+  }
+}
+
+export async function updatePersonnelBlockedPeriods(
+  adminToken: string,
+  person: PersonnelProfile,
+  blockedPeriods: BlockedPeriod[]
+): Promise<void> {
+  await verifyServerAdminToken(adminToken);
+
+  const clean = sanitizeBlockedPeriods(blockedPeriods);
+
+  try {
+    const personRef = doc(db, 'personnel', person.id);
+    const snap = await getDoc(personRef);
+    const batch = writeBatch(db);
+    if (snap.exists()) {
+      batch.update(personRef, {
+        blockedPeriods: clean,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(personRef, {
+        id: person.id,
+        fullName: person.fullName.slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN),
+        warName: person.warName.slice(0, BLUEPRINT_LIMITS.MAX_WAR_NAME_LEN),
+        rank: person.rank.slice(0, BLUEPRINT_LIMITS.MAX_RANK_LEN),
+        company: person.company.slice(0, BLUEPRINT_LIMITS.MAX_COMPANY_LEN),
+        normalizedKey: person.normalizedKey.slice(0, BLUEPRINT_LIMITS.MAX_NORMALIZED_KEY_LEN),
+        active: person.active,
+        scaleMode: person.scaleMode ?? 'both',
+        blockedPeriods: clean,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    const summaryText =
+      clean.length > 0
+        ? clean.map((p) => `${p.reason}: ${p.startDate} a ${p.endDate}`).join(' | ')
+        : 'Sem férias/afastamentos cadastrados';
+    batch.set(doc(db, 'audit_logs', createDocId('log')), {
+      action: 'update_personnel',
+      scheduleId: person.id,
+      scheduleName: 'Efetivo',
+      summary: `Férias/Afastamento atualizado: ${person.rank ? `${person.rank} ` : ''}${person.warName}`.slice(
+        0,
+        BLUEPRINT_LIMITS.MAX_SUMMARY_LEN
+      ),
+      details: summaryText.slice(0, BLUEPRINT_LIMITS.MAX_DETAILS_LEN),
+      actorLabel: 'Administrador',
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `personnel/${person.id}`);
+  }
+}
+
+/**
+ * Batch-applies imported vacation periods (black cells) and folga baseline seed dates from
+ * the linked Google Drive/Sheets workbook into Firestore `personnel` documents in safe 350-op chunks.
+ */
+export async function batchApplySpreadsheetPersonnelData(
+  adminToken: string,
+  updates: {
+    person: PersonnelProfile;
+    blockedPeriods?: BlockedPeriod[];
+    folgaSeedDate?: string;
+  }[]
+): Promise<number> {
+  await verifyServerAdminToken(adminToken);
+  if (updates.length === 0) return 0;
+
+  try {
+    const CHUNK = 350;
+    let updatedCount = 0;
+
+    for (let start = 0; start < updates.length; start += CHUNK) {
+      const slice = updates.slice(start, start + CHUNK);
+      const batch = writeBatch(db);
+
+      for (const item of slice) {
+        const ref = doc(db, 'personnel', item.person.id);
+        const snap = await getDoc(ref);
+        const cleanBlocked =
+          item.blockedPeriods !== undefined
+            ? sanitizeBlockedPeriods(item.blockedPeriods)
+            : sanitizeBlockedPeriods(item.person.blockedPeriods);
+        const cleanSeed =
+          item.folgaSeedDate !== undefined
+            ? sanitizeFolgaSeedDate(item.folgaSeedDate)
+            : sanitizeFolgaSeedDate(item.person.folgaSeedDate);
+
+        if (snap.exists()) {
+          batch.update(ref, {
+            ...(item.blockedPeriods !== undefined ? { blockedPeriods: cleanBlocked } : {}),
+            ...(cleanSeed ? { folgaSeedDate: cleanSeed } : {}),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(ref, {
+            id: item.person.id,
+            fullName: item.person.fullName.slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN),
+            warName: item.person.warName.slice(0, BLUEPRINT_LIMITS.MAX_WAR_NAME_LEN),
+            rank: item.person.rank.slice(0, BLUEPRINT_LIMITS.MAX_RANK_LEN),
+            company: item.person.company.slice(0, BLUEPRINT_LIMITS.MAX_COMPANY_LEN),
+            normalizedKey: item.person.normalizedKey.slice(0, BLUEPRINT_LIMITS.MAX_NORMALIZED_KEY_LEN),
+            active: item.person.active,
+            scaleMode: item.person.scaleMode ?? 'both',
+            ...(cleanBlocked.length > 0 ? { blockedPeriods: cleanBlocked } : {}),
+            ...(cleanSeed ? { folgaSeedDate: cleanSeed } : {}),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        updatedCount += 1;
+      }
+
+      if (start + CHUNK >= updates.length) {
+        batch.set(doc(db, 'audit_logs', createDocId('log')), {
+          action: 'import_personnel',
+          scheduleId: 'planilha-vinculada',
+          scheduleName: 'Planilha Vinculada',
+          summary: `Férias e folgas de Nov/Dez 2026 importadas para ${updatedCount} militar(es)`.slice(
+            0,
+            BLUEPRINT_LIMITS.MAX_SUMMARY_LEN
+          ),
+          details: 'Períodos em preto (Férias) e contagens iniciais de folga sincronizados da planilha.',
+          actorLabel: 'Administrador',
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+    }
+
+    return updatedCount;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'personnel');
   }
 }
 
@@ -859,10 +1090,16 @@ export async function importPersonnelBatch(
       for (const item of chunk) {
         if (item.action === 'create') {
           const id = createDocId('mil');
-          const fullName = item.candidate.fullName.slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN);
-          const warName = item.candidate.warName.slice(0, BLUEPRINT_LIMITS.MAX_WAR_NAME_LEN);
-          const rank = item.candidate.rank.slice(0, BLUEPRINT_LIMITS.MAX_RANK_LEN);
-          const company = item.candidate.company.slice(0, BLUEPRINT_LIMITS.MAX_COMPANY_LEN);
+          const fullName = item.candidate.fullName.trim().slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN);
+          const warName = (item.candidate.warName.trim() || fullName)
+            .toUpperCase()
+            .slice(0, BLUEPRINT_LIMITS.MAX_WAR_NAME_LEN);
+          const rank = normalizeRankLabel(item.candidate.rank.trim()).slice(
+            0,
+            BLUEPRINT_LIMITS.MAX_RANK_LEN
+          );
+          const company = item.candidate.company.trim().slice(0, BLUEPRINT_LIMITS.MAX_COMPANY_LEN);
+          const seniorityOrder = sanitizeSeniorityOrder(item.candidate.seniorityOrder);
           const normalizedKey = buildNormalizedKey(warName, fullName).slice(
             0,
             BLUEPRINT_LIMITS.MAX_NORMALIZED_KEY_LEN
@@ -876,33 +1113,63 @@ export async function importPersonnelBatch(
             company,
             normalizedKey,
             active: true,
+            ...(seniorityOrder !== undefined ? { seniorityOrder } : {}),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
           created += 1;
         } else if (item.action === 'update' && item.matchedProfile) {
           const existing = item.matchedProfile;
-          const nextFullName =
-            item.candidate.fullName.length > existing.fullName.length
-              ? item.candidate.fullName.slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN)
-              : existing.fullName;
-          const nextRank = (item.candidate.rank || existing.rank).slice(
+          const nextFullName = (item.candidate.fullName.trim() || existing.fullName).slice(
+            0,
+            BLUEPRINT_LIMITS.MAX_NAME_LEN
+          );
+          const nextWarName = (item.candidate.warName.trim() || existing.warName)
+            .toUpperCase()
+            .slice(0, BLUEPRINT_LIMITS.MAX_WAR_NAME_LEN);
+          const nextRank = normalizeRankLabel(item.candidate.rank.trim() || existing.rank).slice(
             0,
             BLUEPRINT_LIMITS.MAX_RANK_LEN
           );
-          const nextCompany = (item.candidate.company || existing.company).slice(
+          const nextCompany = (item.candidate.company.trim() || existing.company).slice(
             0,
             BLUEPRINT_LIMITS.MAX_COMPANY_LEN
           );
+          const nextSeniorityOrder = sanitizeSeniorityOrder(
+            item.candidate.seniorityOrder ?? existing.seniorityOrder
+          );
+          const nextKey = buildNormalizedKey(nextWarName, nextFullName).slice(
+            0,
+            BLUEPRINT_LIMITS.MAX_NORMALIZED_KEY_LEN
+          );
 
-          batch.update(doc(db, 'personnel', existing.id), {
-            fullName: nextFullName,
-            warName: existing.warName,
-            rank: nextRank,
-            company: nextCompany,
-            normalizedKey: existing.normalizedKey,
-            updatedAt: serverTimestamp(),
-          });
+          const targetRef = doc(db, 'personnel', existing.id);
+          const existsInCloud = Boolean(existing.createdAt);
+          if (existsInCloud) {
+            batch.update(targetRef, {
+              fullName: nextFullName,
+              warName: nextWarName,
+              rank: nextRank,
+              company: nextCompany,
+              normalizedKey: nextKey,
+              ...(nextSeniorityOrder !== undefined ? { seniorityOrder: nextSeniorityOrder } : {}),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(targetRef, {
+              id: existing.id,
+              fullName: nextFullName,
+              warName: nextWarName,
+              rank: nextRank,
+              company: nextCompany,
+              normalizedKey: nextKey,
+              active: existing.active,
+              ...(nextSeniorityOrder !== undefined ? { seniorityOrder: nextSeniorityOrder } : {}),
+              scaleMode: existing.scaleMode ?? 'both',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
           updated += 1;
         }
       }

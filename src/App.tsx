@@ -11,6 +11,7 @@ import { GuesImportModal } from './components/GuesImportModal';
 import { Header, MobileBottomNav, type AppView } from './components/Header';
 import { HomeOverview } from './components/HomeOverview';
 import { OfflineIndicator } from './components/PWAInstallButton';
+import { PublicMissionsView } from './components/PublicMissionsView';
 import { ScheduleViewer } from './components/ScheduleViewer';
 import { SoldierSearchView } from './components/SoldierSearchView';
 import { BATTALION_PERSONNEL } from './data/battalionPersonnel';
@@ -484,6 +485,10 @@ export default function App() {
                   />
                 )}
 
+                {activeView === 'missions' && (
+                  <PublicMissionsView missions={missions} personnel={personnel} />
+                )}
+
                 {activeView === 'matrix' && (
                   <DynamicMatrixView
                     personnel={personnel}
@@ -499,6 +504,7 @@ export default function App() {
                   <SoldierSearchView
                     schedules={schedules}
                     entriesBySchedule={entriesBySchedule}
+                    personnel={personnel}
                     initialQuery={searchSeedQuery}
                     todayIso={todayIso}
                     onJumpToDuty={(scheduleId, dateIso) =>

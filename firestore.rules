@@ -97,7 +97,7 @@ service cloud.firestore {
         'id', 'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'id', 'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'scaleMode', 'blockedPeriods', 'assignedScheduleIds', 'createdAt', 'updatedAt'
+        'id', 'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'seniorityOrder', 'scaleMode', 'blockedPeriods', 'folgaSeedDate', 'assignedScheduleIds', 'createdAt', 'updatedAt'
       ]) &&
       data.id == personId &&
       isValidId(data.id) &&
@@ -107,12 +107,14 @@ service cloud.firestore {
       data.company is string && data.company.size() <= 60 &&
       data.normalizedKey is string && data.normalizedKey.size() >= 2 && data.normalizedKey.size() <= 140 &&
       data.active is bool &&
+      (!('seniorityOrder' in data) || (data.seniorityOrder is number && data.seniorityOrder >= 0.001 && data.seniorityOrder <= 99999)) &&
       (!('scaleMode' in data) || data.scaleMode in ['both', 'black_only', 'red_only', 'none']) &&
       (!('blockedPeriods' in data) || (
         data.blockedPeriods is list &&
         data.blockedPeriods.size() <= 20 &&
         (data.blockedPeriods.size() == 0 || data.blockedPeriods[0] is map)
       )) &&
+      (!('folgaSeedDate' in data) || data.folgaSeedDate == '' || isValidDateId(data.folgaSeedDate)) &&
       (!('assignedScheduleIds' in data) || (
         data.assignedScheduleIds is list &&
         data.assignedScheduleIds.size() <= 20 &&
@@ -296,7 +298,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'scaleMode', 'blockedPeriods', 'assignedScheduleIds', 'updatedAt'
+          'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'seniorityOrder', 'scaleMode', 'blockedPeriods', 'folgaSeedDate', 'assignedScheduleIds', 'updatedAt'
         ]);
 
       // Soft-deactivation only so historical duties and missions are never orphaned

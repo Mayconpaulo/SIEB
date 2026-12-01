@@ -1,4 +1,6 @@
+import type ExcelJS from 'exceljs';
 import type {
+  BlockedPeriod,
   ImportRowCandidate,
   PersonnelProfile,
   ScheduleEntry,
@@ -8,6 +10,9 @@ import {
   buildNormalizedKey,
   extractMilitaryMentionsFromCell,
   findMatchingPersonnel,
+  formatIsoDateBrShort,
+  formatPersonnelDisplay,
+  getPersonVacationPeriods,
   normalizeMilitaryText,
   normalizeRankLabel,
   parseDutyCell,
@@ -15,16 +20,35 @@ import {
 } from './matrixEngine';
 
 export const OFFICIAL_ROSTER_SPREADSHEET_ID = '1g1JhBPt6LnRxRF7YP77Dp3iXgldKd7FPgy81UHrfiyg';
-export const BACKUP_SCHEDULE_SPREADSHEET_ID = '1rnhOhBPdvhXt4pizZ6iiH-ogW_wmbh63Q57UWx_X24o';
+export const BACKUP_SCHEDULE_SPREADSHEET_ID = '1jBjur4nCx9KN-SzaXZiL3c6CRZ00po_7';
 export const BACKUP_MIRROR_SHEET_TITLE = 'Escalas SIEB';
 
 export const BACKUP_SPREADSHEET_URL = `https://docs.google.com/spreadsheets/d/${BACKUP_SCHEDULE_SPREADSHEET_ID}/edit`;
 
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
+const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3/files';
+const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3/files';
+
+const GOOGLE_SHEET_MIME = 'application/vnd.google-apps.spreadsheet';
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+export const IMPORT_WINDOW_START = '2026-11-01';
+export const IMPORT_WINDOW_END = '2026-12-31';
+
+async function loadExcelJS(): Promise<typeof ExcelJS> {
+  const mod = await import('exceljs');
+  return (mod.default ?? mod) as typeof ExcelJS;
+}
 
 interface SheetMeta {
   sheetId: number;
   title: string;
+}
+
+interface DriveFileMeta {
+  id: string;
+  name: string;
+  mimeType: string;
 }
 
 export class GoogleSheetsAuthError extends Error {
@@ -51,8 +75,8 @@ async function sheetsFetch<T>(
   if (res.status === 401 || res.status === 403) {
     throw new GoogleSheetsAuthError(
       res.status === 401
-        ? 'Sessão do Google Sheets expirada. Reconecte sua conta Google.'
-        : 'Sua conta Google não tem permissão para editar a planilha vinculada.'
+        ? 'Sessão do Google expirada. Reconecte sua conta Google.'
+        : 'Sua conta Google não tem permissão para acessar ou editar a planilha vinculada.'
     );
   }
 
@@ -62,6 +86,74 @@ async function sheetsFetch<T>(
   }
 
   return (await res.json()) as T;
+}
+
+async function fetchDriveFileMeta(fileId: string, accessToken: string): Promise<DriveFileMeta> {
+  const res = await fetch(
+    `${DRIVE_API_BASE}/${fileId}?fields=id,name,mimeType&supportsAllDrives=true`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+  if (res.status === 401 || res.status === 403) {
+    throw new GoogleSheetsAuthError(
+      res.status === 401
+        ? 'Sessão do Google expirada. Reconecte sua conta Google.'
+        : 'Sua conta Google não tem permissão no Google Drive para acessar a planilha vinculada. Reconecte autorizando Google Drive e Planilhas.'
+    );
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Erro ao consultar arquivo no Google Drive (${res.status}): ${body.slice(0, 180)}`);
+  }
+  return (await res.json()) as DriveFileMeta;
+}
+
+async function downloadDriveExcelBuffer(fileId: string, accessToken: string): Promise<ArrayBuffer> {
+  const res = await fetch(`${DRIVE_API_BASE}/${fileId}?alt=media&supportsAllDrives=true`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (res.status === 401 || res.status === 403) {
+    throw new GoogleSheetsAuthError(
+      res.status === 401
+        ? 'Sessão do Google expirada. Reconecte sua conta Google.'
+        : 'Sem permissão para baixar a planilha do Google Drive.'
+    );
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Erro ao baixar planilha do Google Drive (${res.status}): ${body.slice(0, 180)}`);
+  }
+  return await res.arrayBuffer();
+}
+
+async function uploadDriveExcelBuffer(
+  fileId: string,
+  accessToken: string,
+  buffer: ArrayBuffer
+): Promise<void> {
+  const res = await fetch(
+    `${DRIVE_UPLOAD_BASE}/${fileId}?uploadType=media&supportsAllDrives=true`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': XLSX_MIME,
+      },
+      body: buffer,
+    }
+  );
+  if (res.status === 401 || res.status === 403) {
+    throw new GoogleSheetsAuthError(
+      res.status === 401
+        ? 'Sessão do Google expirada. Reconecte sua conta Google.'
+        : 'Sua conta Google não tem permissão de edição no arquivo do Google Drive.'
+    );
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Erro ao gravar planilha no Google Drive (${res.status}): ${body.slice(0, 180)}`);
+  }
 }
 
 function colIndexToA1(colIndex: number): string {
@@ -79,8 +171,24 @@ function quoteSheetTitle(title: string): string {
   return `'${title.replace(/'/g, "''")}'`;
 }
 
-/** Converts a Google Sheets / Excel serial date (days since 1899-12-30) to YYYY-MM-DD */
+function addDaysIso(dateIso: string, deltaDays: number): string {
+  const [y, m, d] = dateIso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+/** Converts an Excel/Sheets date value (Date, serial number, DD/MM/YYYY, YYYY-MM-DD) to YYYY-MM-DD */
 function serialToIsoDate(val: unknown): string | null {
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    const y = val.getUTCFullYear();
+    const m = String(val.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(val.getUTCDate()).padStart(2, '0');
+    if (y >= 2020 && y <= 2040) return `${y}-${m}-${d}`;
+    return null;
+  }
   if (typeof val === 'number' && val > 40000 && val < 70000) {
     const ms = Date.UTC(1899, 11, 30) + Math.round(val) * 86_400_000;
     return new Date(ms).toISOString().slice(0, 10);
@@ -88,10 +196,147 @@ function serialToIsoDate(val: unknown): string | null {
   if (typeof val === 'string') {
     const trimmed = val.trim();
     if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
-    const br = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-    if (br) return `${br[3]}-${br[2]}-${br[1]}`;
+    const br = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+    if (br) {
+      const dd = br[1].padStart(2, '0');
+      const mm = br[2].padStart(2, '0');
+      const yr = br[3].length === 2 ? `20${br[3]}` : br[3];
+      return `${yr}-${mm}-${dd}`;
+    }
   }
   return null;
+}
+
+/** Resolves a month/year hint from merged header cells like "NOVEMBRO 2026", "NOV/26", "DEZ 2026" */
+function parseMonthYearBanner(text: string): { year: number; month: number } | null {
+  const norm = normalizeMilitaryText(text);
+  if (!norm) return null;
+  const yearMatch = norm.match(/\b(202[4-9]|203\d)\b/) ?? norm.match(/[/\-.\s](2[4-9])\b/);
+  const year = yearMatch
+    ? yearMatch[1].length === 2
+      ? Number(`20${yearMatch[1]}`)
+      : Number(yearMatch[1])
+    : 2026;
+  const months: [RegExp, number][] = [
+    [/\bJAN(EIRO)?\b/, 1],
+    [/\bFEV(EREIRO)?\b/, 2],
+    [/\bMAR(CO)?\b/, 3],
+    [/\bABR(IL)?\b/, 4],
+    [/\bMAI(O)?\b/, 5],
+    [/\bJUN(HO)?\b/, 6],
+    [/\bJUL(HO)?\b/, 7],
+    [/\bAGO(STO)?\b/, 8],
+    [/\bSET(EMBRO)?\b/, 9],
+    [/\bOUT(UBRO)?\b/, 10],
+    [/\bNOV(EMBRO)?\b/, 11],
+    [/\bDEZ(EMBRO)?\b/, 12],
+  ];
+  for (const [rx, month] of months) {
+    if (rx.test(norm)) return { year, month };
+  }
+  return null;
+}
+
+/** Extracts plain display text/number from an ExcelJS cell value */
+function extractExcelCellRawValue(val: ExcelJS.CellValue): unknown {
+  if (val === null || val === undefined) return '';
+  if (val instanceof Date) return val;
+  if (typeof val === 'object') {
+    if ('result' in val && val.result !== undefined) {
+      return val.result;
+    }
+    if ('richText' in val && Array.isArray(val.richText)) {
+      return val.richText.map((r) => r.text).join('');
+    }
+    if ('text' in val && typeof val.text === 'string') {
+      return val.text;
+    }
+    if ('error' in val) return '';
+  }
+  return val;
+}
+
+function extractExcelCellNote(cell: ExcelJS.Cell): string {
+  const note = cell.note;
+  if (!note) return '';
+  if (typeof note === 'string') return note.trim();
+  if (typeof note === 'object' && 'texts' in note && Array.isArray(note.texts)) {
+    return note.texts
+      .map((t) => (typeof t.text === 'string' ? t.text : ''))
+      .join('')
+      .trim();
+  }
+  return '';
+}
+
+/** Detects whether an ExcelJS cell has a solid/dark black background fill (= Férias) */
+function isExcelCellBlackFill(cell: ExcelJS.Cell): boolean {
+  const fill = cell.fill;
+  if (!fill || fill.type !== 'pattern') return false;
+  if (!fill.pattern || fill.pattern === 'none') return false;
+
+  const color = fill.fgColor;
+  if (!color) return false;
+
+  const argb = typeof color.argb === 'string' ? color.argb.trim().toUpperCase() : '';
+  if (argb.length >= 6) {
+    const hex = argb.length === 8 ? argb.slice(2) : argb.slice(0, 6);
+    const r = parseInt(hex.slice(0, 2), 16);
+    const g = parseInt(hex.slice(2, 4), 16);
+    const b = parseInt(hex.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return r <= 48 && g <= 48 && b <= 48;
+    }
+  }
+
+  // Excel Office Theme 1 is Dark 1 (Black)
+  if (typeof color.theme === 'number') {
+    const tint = typeof (color as { tint?: number }).tint === 'number'
+      ? (color as { tint?: number }).tint!
+      : 0;
+    if (color.theme === 1 && tint <= 0.25) return true;
+  }
+
+  // Legacy indexed black palette entries
+  const indexed = (color as { indexed?: number }).indexed;
+  if (indexed === 0 || indexed === 8) return true;
+
+  return false;
+}
+
+/** Detects whether a Google Sheets API v4 cell has a black background fill (= Férias) */
+function isSheetsApiCellBlackFill(cell: {
+  effectiveFormat?: {
+    backgroundColor?: { red?: number; green?: number; blue?: number };
+    backgroundColorStyle?: {
+      rgbColor?: { red?: number; green?: number; blue?: number };
+      themeColor?: string;
+    };
+  };
+  userEnteredFormat?: {
+    backgroundColor?: { red?: number; green?: number; blue?: number };
+    backgroundColorStyle?: {
+      rgbColor?: { red?: number; green?: number; blue?: number };
+      themeColor?: string;
+    };
+  };
+}): boolean {
+  const style =
+    cell.userEnteredFormat?.backgroundColorStyle ?? cell.effectiveFormat?.backgroundColorStyle;
+  if (style?.themeColor === 'TEXT') return true;
+
+  const rgb =
+    style?.rgbColor ??
+    cell.userEnteredFormat?.backgroundColor ??
+    cell.effectiveFormat?.backgroundColor;
+  if (!rgb) return false;
+
+  // In Google Sheets protobuf JSON, omitted R/G/B fields default to 0.
+  // Default white cells have { red: 1, green: 1, blue: 1 }; pure black is {} or { red: 0, green: 0, blue: 0 }.
+  const r = rgb.red ?? 0;
+  const g = rgb.green ?? 0;
+  const b = rgb.blue ?? 0;
+  return r <= 0.18 && g <= 0.18 && b <= 0.18;
 }
 
 async function fetchSpreadsheetSheets(
@@ -136,7 +381,6 @@ export async function fetchOfficialRosterFromGoogleSheets(
     return { sheetTitle: targetSheet.title, candidates: [] };
   }
 
-  // Locate columns dynamically from header row
   const headers = rows[0].map((h) => normalizeMilitaryText(String(h ?? '')));
   const rankIdx = headers.findIndex((h) => /PGRAD|GRAD|POSTO/.test(h));
   const fullIdx = headers.findIndex((h) => h === 'NOME' || /NOME COMPLETO/.test(h));
@@ -171,8 +415,11 @@ export async function fetchOfficialRosterFromGoogleSheets(
 export interface GoogleSheetsSyncSummary {
   updatedFolgaCells: number;
   restoredFolgaCells: number;
+  vacationCellsPainted: number;
   backupRowsWritten: number;
   unmatchedCount: number;
+  fileFormat: 'xlsx' | 'google_sheet';
+  fileName: string;
 }
 
 interface DutyDetailForSheet {
@@ -183,39 +430,68 @@ interface DutyDetailForSheet {
   substituteLabel: string | null;
 }
 
-function buildRowIdentityKeys(
-  label: string,
-  personnel: PersonnelProfile[]
-): { personId: string | null; rankWarKey: string; warKey: string } {
-  const parsed = parseMilitaryInput(label);
-  const matched = parsed ? findMatchingPersonnel(parsed, personnel) : undefined;
-  const rankNorm = normalizeRankLabel(parsed?.rank ?? '');
-  const warKey = buildNormalizedKey(parsed?.warName ?? label);
+function inferRankHintFromTabTitle(tabTitle: string): string {
+  const norm = normalizeMilitaryText(tabTitle);
+  if (norm === 'MAJ' || norm.includes('MAJOR')) return 'Maj';
+  if (norm === 'CAP' || norm.includes('CAPIT')) return 'Cap';
+  if (norm === 'TEN' || norm.includes('TENENTE') || norm.includes('OF DIA') || norm.includes('AUX')) {
+    return '1º Ten';
+  }
+  if (norm === 'ADJ' || norm.includes('ADJUNTO')) return '2º Sgt';
+  if (norm.includes('3') && norm.includes('SGT')) return '3º Sgt';
+  if (norm.includes('2') && norm.includes('SGT')) return '2º Sgt';
+  if (norm.includes('1') && norm.includes('SGT')) return '1º Sgt';
+  if (norm === 'CB' || norm.includes('CABO')) return 'Cb';
+  return '';
+}
+
+function matchSoldierLabelToPersonnel(
+  rawLabel: string,
+  personnel: PersonnelProfile[],
+  tabTitle = ''
+): { person: PersonnelProfile | null; rankWarKey: string; warKey: string } {
+  const trimmed = rawLabel.trim();
+  const parsed = parseMilitaryInput(trimmed);
+  let matched = parsed ? findMatchingPersonnel(parsed, personnel) : undefined;
+
+  if (!matched && tabTitle) {
+    const rankHint = inferRankHintFromTabTitle(tabTitle);
+    if (rankHint && parsed && !parsed.rank) {
+      matched = findMatchingPersonnel({ ...parsed, rank: rankHint }, personnel);
+    }
+  }
+
+  // Fallback: warName exact normalized match when tab rank matches or unique match
+  if (!matched && parsed) {
+    const needle = normalizeMilitaryText(parsed.warName);
+    const sameWar = personnel.filter(
+      (p) => normalizeMilitaryText(p.warName) === needle && p.active
+    );
+    if (sameWar.length === 1) {
+      matched = sameWar[0];
+    }
+  }
+
+  const rankNorm = normalizeRankLabel(matched?.rank || parsed?.rank || inferRankHintFromTabTitle(tabTitle));
+  const warKey = buildNormalizedKey(matched?.warName || parsed?.warName || trimmed);
   const rankWarKey = `${normalizeMilitaryText(rankNorm)}|${warKey}`;
+
   return {
-    personId: matched?.id ?? null,
+    person: matched ?? null,
     rankWarKey,
     warKey,
   };
 }
 
-function isRankFolgaTab(title: string): boolean {
+function isFolgaCandidateTab(title: string): boolean {
   const norm = normalizeMilitaryText(title);
-  return (
-    norm === 'MAJ' ||
-    norm === 'CAP' ||
-    norm === 'TEN' ||
-    norm === 'ADJ' ||
-    norm === '3º SGT' ||
-    norm === '3O SGT' ||
-    norm === '3 SGT' ||
-    norm === 'CB'
-  );
+  if (!norm) return false;
+  if (norm === normalizeMilitaryText(BACKUP_MIRROR_SHEET_TITLE)) return false;
+  if (norm.includes('RESUMO') || norm.includes('CONFIG') || norm.includes('LEGENDA')) return false;
+  return true;
 }
 
-/**
- * Adapts a neighbor row's folga formula (e.g. `=IF(HL5="X",1,HL5+1)`) to `targetRowNumber`.
- */
+/** Adapts a neighbor row's folga formula (e.g. `=IF(HL5="X",1,HL5+1)`) to `targetRowNumber`. */
 function adaptFolgaFormulaToRow(
   templateFormula: string,
   templateRowNumber: number,
@@ -225,15 +501,228 @@ function adaptFolgaFormulaToRow(
   return templateFormula.replace(rowRegex, `$1${targetRowNumber}`);
 }
 
+/** Groups sorted ISO dates into contiguous [startDate, endDate] intervals */
+function groupContiguousDates(dates: string[]): { startDate: string; endDate: string }[] {
+  const sorted = Array.from(new Set(dates)).sort();
+  if (sorted.length === 0) return [];
+  const intervals: { startDate: string; endDate: string }[] = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+
+  for (let i = 1; i < sorted.length; i += 1) {
+    const cur = sorted[i];
+    if (cur === addDaysIso(prev, 1)) {
+      prev = cur;
+    } else {
+      intervals.push({ startDate: start, endDate: prev });
+      start = cur;
+      prev = cur;
+    }
+  }
+  intervals.push({ startDate: start, endDate: prev });
+  return intervals;
+}
+
+/** Builds a Set of all ISO dates covered by a person's vacation periods */
+function getVacationDateSetForPerson(person: PersonnelProfile): Set<string> {
+  const dates = new Set<string>();
+  const vacations = getPersonVacationPeriods(person);
+  for (const v of vacations) {
+    let cur = v.startDate;
+    let guard = 0;
+    while (cur <= v.endDate && guard < 366) {
+      dates.add(cur);
+      cur = addDaysIso(cur, 1);
+      guard += 1;
+    }
+  }
+  return dates;
+}
+
+function buildMirrorRows(
+  schedules: ScheduleModel[],
+  entriesBySchedule: Record<string, ScheduleEntry[]>,
+  personnel: PersonnelProfile[]
+): string[][] {
+  const mirrorRows: string[][] = [
+    [
+      'Data',
+      'Dia',
+      'Escala',
+      'Tipo',
+      'Função',
+      'Escalado (Conta na Escala)',
+      'Troca (Quem Ficou)',
+      'Observação',
+    ],
+  ];
+
+  const orderedSchedules = [...schedules].sort((a, b) => a.order - b.order);
+  for (const schedule of orderedSchedules) {
+    const entries = [...(entriesBySchedule[schedule.id] ?? [])].sort((a, b) =>
+      a.date.localeCompare(b.date)
+    );
+    for (const entry of entries) {
+      for (const col of schedule.columns) {
+        const raw = String(entry.assignments[col.id] ?? '').trim();
+        if (!raw) continue;
+        const parsed = parseDutyCell(raw);
+        if (parsed.isNoService) continue;
+        mirrorRows.push([
+          entry.date,
+          entry.dayOfWeek,
+          schedule.name,
+          entry.isRedScale
+            ? entry.holidayLabel
+              ? `Vermelha (${entry.holidayLabel})`
+              : 'Vermelha'
+            : 'Preta',
+          col.label,
+          parsed.scheduledLabel,
+          parsed.isSwap && parsed.substituteLabel ? parsed.substituteLabel : '',
+          entry.notes || '',
+        ]);
+      }
+    }
+  }
+
+  // Also include active vacation periods at the bottom of mirror sheet for full offline backup
+  const withVacations = personnel.filter((p) => getPersonVacationPeriods(p).length > 0);
+  if (withVacations.length > 0) {
+    mirrorRows.push(['', '', '', '', '', '', '', '']);
+    mirrorRows.push([
+      'FÉRIAS',
+      'Início',
+      'Término',
+      'Militar',
+      'Graduação',
+      'Concorrência',
+      'Motivo',
+      '',
+    ]);
+    for (const p of withVacations) {
+      for (const v of getPersonVacationPeriods(p)) {
+        mirrorRows.push([
+          'FÉRIAS',
+          v.startDate,
+          v.endDate,
+          formatPersonnelDisplay(p),
+          p.rank || '',
+          p.scaleMode ?? 'both',
+          v.reason || 'Férias',
+          '',
+        ]);
+      }
+    }
+  }
+
+  return mirrorRows;
+}
+
 /**
- * Synchronizes schedule changes from SIEB directly into the linked Google Sheets workbook:
- * 1. Updates the existing rank folga tabs (`Maj`, `Cap`, `Ten`, `Adj`, `3º Sgt`, `Cb`):
- *    - Writes `"X"` on duty dates for the SCHEDULED soldier (never the swap substitute) so
- *      existing `=IF(prev="X",1,prev+1)` folga formulas recalculate automatically.
- *    - Attaches a cell note showing the exact duty function, schedule name, and swap details.
- *    - Restores the exact folga formula (and clears the note) when a duty is removed.
- * 2. Updates the `Escalas SIEB` mirror tab in the same workbook with all schedules, functions,
- *    scheduled soldiers, and swap substitutes for offline/power-outage continuity.
+ * Dynamically detects the date header row & date->colIndex map (0-based) and soldier name column
+ * for any worksheet grid (works with both ExcelJS and Google Sheets API grids).
+ */
+function detectGridLayout(
+  gridRows: unknown[][],
+  maxHeaderScanRows = 10
+): {
+  dateRowIndex: number;
+  dateToColIndex: Map<string, number>;
+  nameColIndex: number;
+  dataStartRowIndex: number;
+} {
+  let bestDateRow = -1;
+  let bestDateMap = new Map<string, number>();
+
+  const scanLimit = Math.min(gridRows.length, maxHeaderScanRows);
+  for (let r = 0; r < scanLimit; r += 1) {
+    const row = gridRows[r] ?? [];
+    const found = new Map<string, number>();
+    for (let c = 0; c < row.length; c += 1) {
+      const iso = serialToIsoDate(row[c]);
+      if (iso) {
+        found.set(iso, c);
+      }
+    }
+    if (found.size > bestDateMap.size) {
+      bestDateMap = found;
+      bestDateRow = r;
+    }
+  }
+
+  // Fallback: if dates are day numbers 1..31 under a Month/Year banner row (e.g. NOVEMBRO / DEZEMBRO)
+  if (bestDateMap.size < 5) {
+    for (let bannerRow = 0; bannerRow < Math.min(gridRows.length - 1, 6); bannerRow += 1) {
+      const bRow = gridRows[bannerRow] ?? [];
+      let currentMonthYear: { year: number; month: number } | null = null;
+      const colMonth = new Map<number, { year: number; month: number }>();
+      for (let c = 0; c < bRow.length; c += 1) {
+        const parsed = parseMonthYearBanner(String(bRow[c] ?? ''));
+        if (parsed) currentMonthYear = parsed;
+        if (currentMonthYear) colMonth.set(c, currentMonthYear);
+      }
+      if (colMonth.size === 0) continue;
+
+      for (let dayRow = bannerRow + 1; dayRow < Math.min(gridRows.length, bannerRow + 4); dayRow += 1) {
+        const dRow = gridRows[dayRow] ?? [];
+        const found = new Map<string, number>();
+        for (let c = 0; c < dRow.length; c += 1) {
+          const ym = colMonth.get(c);
+          if (!ym) continue;
+          const raw = dRow[c];
+          const num =
+            typeof raw === 'number'
+              ? raw
+              : typeof raw === 'string' && /^\d{1,2}$/.test(raw.trim())
+              ? Number(raw.trim())
+              : NaN;
+          if (Number.isInteger(num) && num >= 1 && num <= 31) {
+            const iso = `${ym.year}-${String(ym.month).padStart(2, '0')}-${String(num).padStart(2, '0')}`;
+            found.set(iso, c);
+          }
+        }
+        if (found.size > bestDateMap.size) {
+          bestDateMap = found;
+          bestDateRow = dayRow;
+        }
+      }
+    }
+  }
+
+  // Determine soldier name column (first column before the earliest date column that has names)
+  const minDateCol =
+    bestDateMap.size > 0 ? Math.min(...Array.from(bestDateMap.values())) : 1;
+  let nameColIndex = 0;
+  if (minDateCol > 1) {
+    let bestScore = -1;
+    for (let c = 0; c < Math.min(minDateCol, 4); c += 1) {
+      let textRows = 0;
+      for (let r = Math.max(bestDateRow + 1, 2); r < Math.min(gridRows.length, 40); r += 1) {
+        const v = String(gridRows[r]?.[c] ?? '').trim();
+        if (v.length >= 3 && /[A-Za-zÀ-ÿ]/.test(v) && !/^\d+$/.test(v)) {
+          textRows += 1;
+        }
+      }
+      if (textRows > bestScore) {
+        bestScore = textRows;
+        nameColIndex = c;
+      }
+    }
+  }
+
+  return {
+    dateRowIndex: bestDateRow,
+    dateToColIndex: bestDateMap,
+    nameColIndex,
+    dataStartRowIndex: Math.max(bestDateRow + 1, 2),
+  };
+}
+
+/**
+ * Synchronizes schedule changes & vacation periods (black cells) from SIEB directly into the
+ * linked workbook (`1jBjur4nCx9KN-SzaXZiL3c6CRZ00po_7`).
+ * Automatically detects whether the file is an `.xlsx` in Google Drive or a native Google Sheet!
  */
 export async function syncScheduleChangesToGoogleSheets(
   accessToken: string,
@@ -241,19 +730,23 @@ export async function syncScheduleChangesToGoogleSheets(
     schedules: ScheduleModel[];
     entriesBySchedule: Record<string, ScheduleEntry[]>;
     personnel: PersonnelProfile[];
-    /** Restrict folga-tab updates to specific modified ISO dates (omit to sync all dates in schedules) */
     targetDates?: string[];
-    /** Map of dateIso -> array of previously scheduled raw cell values removed in this edit */
     removedCellValuesByDate?: Map<string, string[]>;
+    syncVacations?: boolean;
   }
 ): Promise<GoogleSheetsSyncSummary> {
-  const { schedules, entriesBySchedule, personnel, targetDates, removedCellValuesByDate } = params;
+  const {
+    schedules,
+    entriesBySchedule,
+    personnel,
+    targetDates,
+    removedCellValuesByDate,
+    syncVacations = true,
+  } = params;
 
-  const sheets = await fetchSpreadsheetSheets(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
-  const folgaTabs = sheets.filter((s) => isRankFolgaTab(s.title));
+  const fileMeta = await fetchDriveFileMeta(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
 
   // Build map of active duties per date attributed strictly to the SCHEDULED soldier
-  // Keyed by personId AND by rankWarKey fallback
   const dutiesByDate = new Map<string, Map<string, DutyDetailForSheet[]>>();
   const allDatesInSchedules = new Set<string>();
 
@@ -320,9 +813,16 @@ export async function syncScheduleChangesToGoogleSheets(
           )}|${buildNormalizedKey(matched?.warName || mention.effective.warName)}`
         );
       }
-      if (keySet.size > 0) {
-        removedKeysByDate.set(date, keySet);
-      }
+      if (keySet.size > 0) removedKeysByDate.set(date, keySet);
+    }
+  }
+
+  // Build map of vacation date sets per personId
+  const vacationDatesByPersonId = new Map<string, Set<string>>();
+  if (syncVacations) {
+    for (const p of personnel) {
+      const set = getVacationDateSetForPerson(p);
+      if (set.size > 0) vacationDatesByPersonId.set(p.id, set);
     }
   }
 
@@ -331,20 +831,211 @@ export async function syncScheduleChangesToGoogleSheets(
       ? Array.from(new Set(targetDates))
       : Array.from(allDatesInSchedules);
 
+  const mirrorRows = buildMirrorRows(schedules, entriesBySchedule, personnel);
+
+  // Branch 1: Excel (.xlsx) file stored in Google Drive (preserve styles/formulas via ExcelJS)
+  if (fileMeta.mimeType !== GOOGLE_SHEET_MIME) {
+    const [rawBuf, ExcelJSLib] = await Promise.all([
+      downloadDriveExcelBuffer(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken),
+      loadExcelJS(),
+    ]);
+    const workbook = new ExcelJSLib.Workbook();
+    await workbook.xlsx.load(rawBuf);
+
+    let updatedFolgaCells = 0;
+    let restoredFolgaCells = 0;
+    let vacationCellsPainted = 0;
+    const matchedDutyKeys = new Set<string>();
+
+    for (const ws of workbook.worksheets) {
+      if (!isFolgaCandidateTab(ws.name)) continue;
+
+      const maxRow = Math.min(ws.rowCount || 0, 300);
+      const maxCol = Math.min(ws.columnCount || 0, 420);
+      if (maxRow < 3 || maxCol < 3) continue;
+
+      const gridRows: unknown[][] = [];
+      for (let r = 1; r <= maxRow; r += 1) {
+        const row = ws.getRow(r);
+        const arr: unknown[] = [];
+        for (let c = 1; c <= maxCol; c += 1) {
+          arr.push(extractExcelCellRawValue(row.getCell(c).value));
+        }
+        gridRows.push(arr);
+      }
+
+      const layout = detectGridLayout(gridRows);
+      if (layout.dateToColIndex.size === 0) continue;
+
+      // Map soldier rows
+      const rowEntries: { rowNumber: number; person: PersonnelProfile | null; rankWarKey: string }[] = [];
+      for (let r = layout.dataStartRowIndex; r < gridRows.length; r += 1) {
+        const rawLabel = String(gridRows[r]?.[layout.nameColIndex] ?? '').trim();
+        if (!rawLabel || rawLabel.length < 2) continue;
+        const ident = matchSoldierLabelToPersonnel(rawLabel, personnel, ws.name);
+        rowEntries.push({
+          rowNumber: r + 1,
+          person: ident.person,
+          rankWarKey: ident.rankWarKey,
+        });
+      }
+
+      // Sync duties on datesToSync
+      for (const date of datesToSync) {
+        const colIdx0 = layout.dateToColIndex.get(date);
+        if (colIdx0 === undefined) continue;
+        const colNum1 = colIdx0 + 1;
+        const dateDuties = dutiesByDate.get(date);
+        const removedSet = removedKeysByDate.get(date);
+
+        // Find a template formula in this column in case we need to restore a cleared cell
+        let colTemplate: { formula: string; rowNum: number } | null = null;
+        const findTemplate = () => {
+          if (colTemplate) return colTemplate;
+          for (const re of rowEntries.slice(0, 40)) {
+            const val = ws.getRow(re.rowNumber).getCell(colNum1).value;
+            if (val && typeof val === 'object' && 'formula' in val && typeof val.formula === 'string') {
+              colTemplate = { formula: val.formula, rowNum: re.rowNumber };
+              break;
+            }
+          }
+          return colTemplate;
+        };
+
+        for (const rowEntry of rowEntries) {
+          const pid = rowEntry.person?.id ?? null;
+          const duties =
+            (pid ? dateDuties?.get(pid) : undefined) ?? dateDuties?.get(rowEntry.rankWarKey);
+
+          const cell = ws.getRow(rowEntry.rowNumber).getCell(colNum1);
+
+          if (duties && duties.length > 0) {
+            matchedDutyKeys.add(`${date}|${pid ?? rowEntry.rankWarKey}`);
+            cell.value = 'X';
+            const noteLines = duties.map((d) =>
+              d.isSwap && d.substituteLabel
+                ? `${d.columnLabel} (${d.scheduleName})\nTroca: ficou ${d.substituteLabel} no lugar`
+                : `${d.columnLabel} (${d.scheduleName})`
+            );
+            cell.note = noteLines.join('\n---\n');
+            updatedFolgaCells += 1;
+          } else if (
+            removedSet &&
+            ((pid && removedSet.has(pid)) || removedSet.has(rowEntry.rankWarKey))
+          ) {
+            const tpl = findTemplate();
+            if (tpl) {
+              const adapted = adaptFolgaFormulaToRow(tpl.formula, tpl.rowNum, rowEntry.rowNumber);
+              cell.value = { formula: adapted };
+            } else {
+              cell.value = null;
+            }
+            cell.note = '';
+            restoredFolgaCells += 1;
+          }
+        }
+      }
+
+      // Paint solid black fill on all vacation dates for matched soldiers
+      if (syncVacations) {
+        for (const rowEntry of rowEntries) {
+          if (!rowEntry.person) continue;
+          const vacDates = vacationDatesByPersonId.get(rowEntry.person.id);
+          if (!vacDates || vacDates.size === 0) continue;
+          const vacList = getPersonVacationPeriods(rowEntry.person);
+
+          for (const vacDate of vacDates) {
+            const colIdx0 = layout.dateToColIndex.get(vacDate);
+            if (colIdx0 === undefined) continue;
+            const cell = ws.getRow(rowEntry.rowNumber).getCell(colIdx0 + 1);
+            // Never overwrite an active duty cell
+            if (dutiesByDate.get(vacDate)?.has(rowEntry.person.id)) continue;
+            cell.fill = {
+              type: 'pattern',
+              pattern: 'solid',
+              fgColor: { argb: 'FF000000' },
+            };
+            const matchingPeriod = vacList.find(
+              (v) => vacDate >= v.startDate && vacDate <= v.endDate
+            );
+            if (matchingPeriod) {
+              cell.note = `Férias (${formatIsoDateBrShort(matchingPeriod.startDate)} a ${formatIsoDateBrShort(matchingPeriod.endDate)})`;
+            }
+            vacationCellsPainted += 1;
+          }
+        }
+      }
+    }
+
+    // Update or create the `Escalas SIEB` mirror tab inside the .xlsx workbook
+    let mirrorWs = workbook.getWorksheet(BACKUP_MIRROR_SHEET_TITLE);
+    if (mirrorWs) {
+      workbook.removeWorksheet(mirrorWs.id);
+    }
+    mirrorWs = workbook.addWorksheet(BACKUP_MIRROR_SHEET_TITLE, {
+      views: [{ state: 'frozen', ySplit: 1 }],
+    });
+    for (const r of mirrorRows) {
+      mirrorWs.addRow(r);
+    }
+    const headerRow = mirrorWs.getRow(1);
+    headerRow.font = { bold: true };
+    mirrorWs.columns = [
+      { width: 13 },
+      { width: 8 },
+      { width: 28 },
+      { width: 18 },
+      { width: 24 },
+      { width: 28 },
+      { width: 26 },
+      { width: 32 },
+    ];
+
+    const outBuffer = await workbook.xlsx.writeBuffer();
+    const bytes =
+      outBuffer instanceof ArrayBuffer
+        ? new Uint8Array(outBuffer)
+        : new Uint8Array(outBuffer as ArrayBufferView['buffer'] extends never ? never : Uint8Array);
+    const arrayBuf = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(arrayBuf).set(bytes);
+    await uploadDriveExcelBuffer(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken, arrayBuf);
+
+    let totalTargetDuties = 0;
+    for (const date of datesToSync) {
+      const map = dutiesByDate.get(date);
+      if (!map) continue;
+      const seen = new Set<string>();
+      for (const list of map.values()) {
+        for (const d of list) seen.add(`${d.scheduleName}|${d.columnLabel}|${d.scheduledLabel}`);
+      }
+      totalTargetDuties += seen.size;
+    }
+
+    return {
+      updatedFolgaCells,
+      restoredFolgaCells,
+      vacationCellsPainted,
+      backupRowsWritten: Math.max(0, mirrorRows.length - 1),
+      unmatchedCount: Math.max(0, totalTargetDuties - matchedDutyKeys.size),
+      fileFormat: 'xlsx',
+      fileName: fileMeta.name,
+    };
+  }
+
+  // Branch 2: Native Google Sheets workbook (Google Sheets API v4)
+  const sheets = await fetchSpreadsheetSheets(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
+  const folgaTabs = sheets.filter((s) => isFolgaCandidateTab(s.title));
+
   const valueUpdates: { range: string; values: string[][] }[] = [];
-  const noteRequests: Record<string, unknown>[] = [];
+  const structuralRequests: Record<string, unknown>[] = [];
   let updatedFolgaCells = 0;
   let restoredFolgaCells = 0;
+  let vacationCellsPainted = 0;
   const matchedDutyKeys = new Set<string>();
 
-  // Step A: Update existing rank folga tabs without breaking formulas
-  if (folgaTabs.length > 0 && datesToSync.length > 0) {
-    // Batch-fetch date header row (Row 2) and column A (A5:A250) across all folga tabs in ONE API call
+  if (folgaTabs.length > 0 && (datesToSync.length > 0 || syncVacations)) {
     const rangesQuery = folgaTabs
-      .flatMap((tab) => [
-        `ranges=${encodeURIComponent(`${quoteSheetTitle(tab.title)}!A2:XV2`)}`,
-        `ranges=${encodeURIComponent(`${quoteSheetTitle(tab.title)}!A5:A250`)}`,
-      ])
+      .map((tab) => `ranges=${encodeURIComponent(`${quoteSheetTitle(tab.title)}!A1:NZ200`)}`)
       .join('&');
 
     const batchRead = await sheetsFetch<{
@@ -355,8 +1046,6 @@ export async function syncScheduleChangesToGoogleSheets(
     );
 
     const valueRanges = batchRead.valueRanges ?? [];
-
-    // Identify any columns where we need to restore a formula (when a duty was cleared)
     const formulaLookupQueue: {
       tab: SheetMeta;
       colIndex: number;
@@ -366,49 +1055,41 @@ export async function syncScheduleChangesToGoogleSheets(
 
     for (let t = 0; t < folgaTabs.length; t++) {
       const tab = folgaTabs[t];
-      const dateHeaderRow = valueRanges[t * 2]?.values?.[0] ?? [];
-      const soldierColRows = valueRanges[t * 2 + 1]?.values ?? [];
+      const gridRows = valueRanges[t]?.values ?? [];
+      const layout = detectGridLayout(gridRows);
+      if (layout.dateToColIndex.size === 0) continue;
 
-      const dateToColIndex = new Map<string, number>();
-      for (let c = 0; c < dateHeaderRow.length; c++) {
-        const iso = serialToIsoDate(dateHeaderRow[c]);
-        if (iso) {
-          dateToColIndex.set(iso, c);
-        }
-      }
-
-      // Map each soldier row in this tab
       const rowEntries: {
         rowNumber: number;
-        personId: string | null;
+        person: PersonnelProfile | null;
         rankWarKey: string;
       }[] = [];
 
-      for (let r = 0; r < soldierColRows.length; r++) {
-        const rawLabel = String(soldierColRows[r]?.[0] ?? '').trim();
-        if (!rawLabel) continue;
-        const ident = buildRowIdentityKeys(rawLabel, personnel);
+      for (let r = layout.dataStartRowIndex; r < gridRows.length; r++) {
+        const rawLabel = String(gridRows[r]?.[layout.nameColIndex] ?? '').trim();
+        if (!rawLabel || rawLabel.length < 2) continue;
+        const ident = matchSoldierLabelToPersonnel(rawLabel, personnel, tab.title);
         rowEntries.push({
-          rowNumber: r + 5, // A5 is row 5
-          personId: ident.personId,
+          rowNumber: r + 1,
+          person: ident.person,
           rankWarKey: ident.rankWarKey,
         });
       }
 
       for (const date of datesToSync) {
-        const colIndex = dateToColIndex.get(date);
+        const colIndex = layout.dateToColIndex.get(date);
         if (colIndex === undefined) continue;
         const colLetter = colIndexToA1(colIndex);
         const dateDuties = dutiesByDate.get(date);
         const removedSet = removedKeysByDate.get(date);
 
         for (const rowEntry of rowEntries) {
+          const pid = rowEntry.person?.id ?? null;
           const duties =
-            (rowEntry.personId ? dateDuties?.get(rowEntry.personId) : undefined) ??
-            dateDuties?.get(rowEntry.rankWarKey);
+            (pid ? dateDuties?.get(pid) : undefined) ?? dateDuties?.get(rowEntry.rankWarKey);
 
           if (duties && duties.length > 0) {
-            matchedDutyKeys.add(`${date}|${rowEntry.personId ?? rowEntry.rankWarKey}`);
+            matchedDutyKeys.add(`${date}|${pid ?? rowEntry.rankWarKey}`);
             valueUpdates.push({
               range: `${quoteSheetTitle(tab.title)}!${colLetter}${rowEntry.rowNumber}`,
               values: [['X']],
@@ -418,7 +1099,7 @@ export async function syncScheduleChangesToGoogleSheets(
                 ? `${d.columnLabel} (${d.scheduleName})\nTroca: ficou ${d.substituteLabel} no lugar`
                 : `${d.columnLabel} (${d.scheduleName})`
             );
-            noteRequests.push({
+            structuralRequests.push({
               updateCells: {
                 range: {
                   sheetId: tab.sheetId,
@@ -434,8 +1115,7 @@ export async function syncScheduleChangesToGoogleSheets(
             updatedFolgaCells += 1;
           } else if (
             removedSet &&
-            ((rowEntry.personId && removedSet.has(rowEntry.personId)) ||
-              removedSet.has(rowEntry.rankWarKey))
+            ((pid && removedSet.has(pid)) || removedSet.has(rowEntry.rankWarKey))
           ) {
             formulaLookupQueue.push({
               tab,
@@ -446,9 +1126,56 @@ export async function syncScheduleChangesToGoogleSheets(
           }
         }
       }
+
+      // Paint black fill for vacations
+      if (syncVacations) {
+        for (const rowEntry of rowEntries) {
+          if (!rowEntry.person) continue;
+          const vacDates = vacationDatesByPersonId.get(rowEntry.person.id);
+          if (!vacDates || vacDates.size === 0) continue;
+          const vacList = getPersonVacationPeriods(rowEntry.person);
+
+          for (const vacDate of vacDates) {
+            const colIndex = layout.dateToColIndex.get(vacDate);
+            if (colIndex === undefined) continue;
+            if (dutiesByDate.get(vacDate)?.has(rowEntry.person.id)) continue;
+            const matchingPeriod = vacList.find(
+              (v) => vacDate >= v.startDate && vacDate <= v.endDate
+            );
+            structuralRequests.push({
+              updateCells: {
+                range: {
+                  sheetId: tab.sheetId,
+                  startRowIndex: rowEntry.rowNumber - 1,
+                  endRowIndex: rowEntry.rowNumber,
+                  startColumnIndex: colIndex,
+                  endColumnIndex: colIndex + 1,
+                },
+                rows: [
+                  {
+                    values: [
+                      {
+                        userEnteredFormat: {
+                          backgroundColor: { red: 0, green: 0, blue: 0 },
+                        },
+                        ...(matchingPeriod
+                          ? {
+                              note: `Férias (${formatIsoDateBrShort(matchingPeriod.startDate)} a ${formatIsoDateBrShort(matchingPeriod.endDate)})`,
+                            }
+                          : {}),
+                      },
+                    ],
+                  },
+                ],
+                fields: 'userEnteredFormat.backgroundColor,note',
+              },
+            });
+            vacationCellsPainted += 1;
+          }
+        }
+      }
     }
 
-    // Restore original folga formulas for any removed duties by reading a neighbor row's formula
     if (formulaLookupQueue.length > 0) {
       const uniqueCols = Array.from(
         new Map(
@@ -462,7 +1189,7 @@ export async function syncScheduleChangesToGoogleSheets(
       const formulaRanges = uniqueCols
         .map(
           (u) =>
-            `ranges=${encodeURIComponent(`${quoteSheetTitle(u.tab.title)}!${u.colLetter}5:${u.colLetter}35`)}`
+            `ranges=${encodeURIComponent(`${quoteSheetTitle(u.tab.title)}!${u.colLetter}4:${u.colLetter}35`)}`
         )
         .join('&');
 
@@ -481,7 +1208,7 @@ export async function syncScheduleChangesToGoogleSheets(
           if (val.startsWith('=IF(') || val.startsWith('=')) {
             templateByTabCol.set(`${u.tab.title}!${u.colLetter}`, {
               formula: val,
-              rowNum: r + 5,
+              rowNum: r + 4,
             });
             break;
           }
@@ -497,7 +1224,7 @@ export async function syncScheduleChangesToGoogleSheets(
           range: `${quoteSheetTitle(item.tab.title)}!${item.colLetter}${item.rowNumber}`,
           values: [[restoredVal]],
         });
-        noteRequests.push({
+        structuralRequests.push({
           updateCells: {
             range: {
               sheetId: item.tab.sheetId,
@@ -515,7 +1242,7 @@ export async function syncScheduleChangesToGoogleSheets(
     }
   }
 
-  // Step B: Ensure `Escalas SIEB` mirror tab exists and write complete offline-ready schedule backup
+  // Ensure `Escalas SIEB` mirror tab exists
   let mirrorSheet = sheets.find((s) => s.title === BACKUP_MIRROR_SHEET_TITLE);
   if (!mirrorSheet) {
     const addRes = await sheetsFetch<{
@@ -542,44 +1269,6 @@ export async function syncScheduleChangesToGoogleSheets(
     };
   }
 
-  const mirrorRows: string[][] = [
-    [
-      'Data',
-      'Dia',
-      'Escala',
-      'Tipo',
-      'Função',
-      'Escalado (Conta na Escala)',
-      'Troca (Quem Ficou)',
-      'Observação',
-    ],
-  ];
-
-  const orderedSchedules = [...schedules].sort((a, b) => a.order - b.order);
-  for (const schedule of orderedSchedules) {
-    const entries = [...(entriesBySchedule[schedule.id] ?? [])].sort((a, b) =>
-      a.date.localeCompare(b.date)
-    );
-    for (const entry of entries) {
-      for (const col of schedule.columns) {
-        const raw = String(entry.assignments[col.id] ?? '').trim();
-        if (!raw) continue;
-        const parsed = parseDutyCell(raw);
-        mirrorRows.push([
-          entry.date,
-          entry.dayOfWeek,
-          schedule.name,
-          entry.isRedScale ? (entry.holidayLabel ? `Vermelha (${entry.holidayLabel})` : 'Vermelha') : 'Preta',
-          col.label,
-          parsed.scheduledLabel,
-          parsed.isSwap && parsed.substituteLabel ? parsed.substituteLabel : '',
-          entry.notes || '',
-        ]);
-      }
-    }
-  }
-
-  // Clear previous mirror rows so deleted assignments never linger
   await sheetsFetch(
     `/${BACKUP_SCHEDULE_SPREADSHEET_ID}/values/${encodeURIComponent(
       `${quoteSheetTitle(BACKUP_MIRROR_SHEET_TITLE)}!A1:H5000`
@@ -593,39 +1282,30 @@ export async function syncScheduleChangesToGoogleSheets(
     values: mirrorRows,
   });
 
-  // Commit all cell value & formula updates in one batch call
   if (valueUpdates.length > 0) {
-    await sheetsFetch(
-      `/${BACKUP_SCHEDULE_SPREADSHEET_ID}/values:batchUpdate`,
-      accessToken,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          valueInputOption: 'USER_ENTERED',
-          data: valueUpdates,
-        }),
-      }
-    );
-  }
-
-  // Commit all cell notes in one structural batchUpdate call
-  if (noteRequests.length > 0) {
-    await sheetsFetch(`/${BACKUP_SCHEDULE_SPREADSHEET_ID}:batchUpdate`, accessToken, {
+    await sheetsFetch(`/${BACKUP_SCHEDULE_SPREADSHEET_ID}/values:batchUpdate`, accessToken, {
       method: 'POST',
-      body: JSON.stringify({ requests: noteRequests }),
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: valueUpdates,
+      }),
     });
   }
 
-  // Count how many distinct duty assignments on targetDates had no matching row in rank folga tabs (e.g. Sd/Sd EV)
+  if (structuralRequests.length > 0) {
+    await sheetsFetch(`/${BACKUP_SCHEDULE_SPREADSHEET_ID}:batchUpdate`, accessToken, {
+      method: 'POST',
+      body: JSON.stringify({ requests: structuralRequests }),
+    });
+  }
+
   let totalTargetDuties = 0;
   for (const date of datesToSync) {
     const map = dutiesByDate.get(date);
     if (!map) continue;
     const seen = new Set<string>();
     for (const list of map.values()) {
-      for (const d of list) {
-        seen.add(`${d.scheduleName}|${d.columnLabel}|${d.scheduledLabel}`);
-      }
+      for (const d of list) seen.add(`${d.scheduleName}|${d.columnLabel}|${d.scheduledLabel}`);
     }
     totalTargetDuties += seen.size;
   }
@@ -633,7 +1313,483 @@ export async function syncScheduleChangesToGoogleSheets(
   return {
     updatedFolgaCells,
     restoredFolgaCells,
+    vacationCellsPainted,
     backupRowsWritten: Math.max(0, mirrorRows.length - 1),
     unmatchedCount: Math.max(0, totalTargetDuties - matchedDutyKeys.size),
+    fileFormat: 'google_sheet',
+    fileName: fileMeta.name,
   };
+}
+
+// --- IMPORT NOV & DEC 2026 SV + FOLGAS + BLACK-SHADED FÉRIAS FROM LINKED SPREADSHEET ---
+
+export interface ImportedDutyAssignment {
+  tabTitle: string;
+  date: string; // YYYY-MM-DD (strictly 2026-11-01..2026-12-31)
+  person: PersonnelProfile;
+  rawMarker: string;
+  note: string;
+  suggestedScheduleId: string;
+  suggestedColumnId: string;
+}
+
+export interface ImportedVacationEntry {
+  person: PersonnelProfile;
+  tabTitle: string;
+  periods: BlockedPeriod[];
+}
+
+export interface ImportedFolgaBaseline {
+  person: PersonnelProfile;
+  tabTitle: string;
+  referenceDate: string; // First non-SV numeric date in Nov/Dec 2026
+  folgaDaysOnRefDate: number;
+  computedFolgaSeedDate: string; // YYYY-MM-DD implied last duty date
+}
+
+export interface SpreadsheetTabImportSummary {
+  tabTitle: string;
+  datesFoundCount: number;
+  matchedSoldiersCount: number;
+  dutiesCount: number;
+  vacationSoldiersCount: number;
+  folgasCount: number;
+  defaultScheduleId: string;
+  defaultColumnId: string;
+}
+
+export interface SpreadsheetNovDecImportPreview {
+  fileName: string;
+  fileFormat: 'xlsx' | 'google_sheet';
+  tabs: SpreadsheetTabImportSummary[];
+  duties: ImportedDutyAssignment[];
+  vacations: ImportedVacationEntry[];
+  folgaBaselines: ImportedFolgaBaseline[];
+  unmatchedNames: { tabTitle: string; rawName: string }[];
+}
+
+/** Suggests the best (scheduleId, columnId) for a duty based on cell note, cell text, tab title, and soldier */
+function suggestScheduleAndColumn(
+  tabTitle: string,
+  cellText: string,
+  cellNote: string,
+  person: PersonnelProfile,
+  schedules: ScheduleModel[]
+): { scheduleId: string; columnId: string } {
+  if (schedules.length === 0) return { scheduleId: '', columnId: '' };
+
+  const combinedText = normalizeMilitaryText(`${cellNote} ${cellText} ${tabTitle}`);
+
+  // 1. Direct match against column labels or schedule names
+  let best: { scheduleId: string; columnId: string; score: number } | null = null;
+  for (const sch of schedules) {
+    const schNorm = normalizeMilitaryText(`${sch.name} ${sch.shortCode}`);
+    for (const col of sch.columns) {
+      const colNorm = normalizeMilitaryText(col.label);
+      let score = 0;
+
+      if (cellNote && normalizeMilitaryText(cellNote).includes(colNorm)) score += 100;
+      if (cellText && cellText.length >= 2 && colNorm.includes(normalizeMilitaryText(cellText))) {
+        score += 70;
+      }
+      if (combinedText.includes(colNorm)) score += 60;
+      if (combinedText.includes(schNorm)) score += 30;
+
+      // Semantic rules matching the battalion's tabs
+      const tabNorm = normalizeMilitaryText(tabTitle);
+      if ((tabNorm === 'MAJ' || tabNorm === 'CAP') && /OFICIAL DE DIA|OF DIA/.test(colNorm)) {
+        score += 90;
+      }
+      if (tabNorm === 'TEN' && /AUX|SUP|OFICIAL DE DIA|CMT|PEL/.test(`${schNorm} ${colNorm}`)) {
+        score += 40;
+      }
+      if (tabNorm === 'ADJ' && /ADJUNTO|ADJ/.test(`${schNorm} ${colNorm}`)) {
+        score += 95;
+      }
+      if (tabNorm.includes('3') && tabNorm.includes('SGT')) {
+        if (/CMT.*GDA|GUARDA|SGT.*DIA|PERMAN/.test(`${schNorm} ${colNorm}`)) score += 75;
+      }
+      if (tabNorm === 'CB' && /CB.*DIA|CABO|GDA|SEG|MOT/.test(`${schNorm} ${colNorm}`)) {
+        score += 70;
+      }
+
+      // Bonus if soldier is explicitly assigned to this schedule
+      if (person.assignedScheduleIds?.includes(sch.id)) {
+        score += 50;
+      }
+
+      if (!best || score > best.score) {
+        best = { scheduleId: sch.id, columnId: col.id, score };
+      }
+    }
+  }
+
+  if (best && best.score > 0) {
+    return { scheduleId: best.scheduleId, columnId: best.columnId };
+  }
+
+  const fallback = schedules[0];
+  return {
+    scheduleId: fallback.id,
+    columnId: fallback.columns[0]?.id ?? '',
+  };
+}
+
+function isDutyMarkerText(rawText: string): boolean {
+  const clean = normalizeMilitaryText(rawText);
+  if (!clean) return false;
+  if (/^\d+([.,]\d+)?$/.test(clean)) return false; // pure folga number
+  if (clean === '-' || clean === '—' || clean === 'N/A' || clean === 'NA') return false;
+  if (/^(FER|FERIAS|DISP|DISPENSA|BAIXA|LICENCA|LUTO|NUPCIAS|N\/C|NC|AFAST)/.test(clean)) {
+    return false;
+  }
+  // X, SV, S, P, V, or any short duty code like "OF DIA", "ADJ", "CMT GDA", "MOT", "SEG"
+  return clean === 'X' || clean === 'SV' || clean === 'S' || clean === 'P' || clean === 'V' || /[A-Z]{2,}/.test(clean);
+}
+
+function isVacationText(rawText: string): boolean {
+  const clean = normalizeMilitaryText(rawText);
+  return clean === 'FER' || clean.includes('FERIAS');
+}
+
+interface ParsedTabGrid {
+  title: string;
+  rows: {
+    value: unknown;
+    note: string;
+    isBlack: boolean;
+  }[][];
+}
+
+function analyzeParsedTabsForNovDec2026(
+  fileName: string,
+  fileFormat: 'xlsx' | 'google_sheet',
+  parsedTabs: ParsedTabGrid[],
+  personnel: PersonnelProfile[],
+  schedules: ScheduleModel[]
+): SpreadsheetNovDecImportPreview {
+  const tabsSummary: SpreadsheetTabImportSummary[] = [];
+  const duties: ImportedDutyAssignment[] = [];
+  const vacationsByPerson = new Map<string, { person: PersonnelProfile; tabTitle: string; dates: string[] }>();
+  const folgaBaselineByPerson = new Map<string, ImportedFolgaBaseline>();
+  const unmatchedMap = new Map<string, { tabTitle: string; rawName: string }>();
+
+  for (const tab of parsedTabs) {
+    if (!isFolgaCandidateTab(tab.title)) continue;
+    const rawValueGrid = tab.rows.map((r) => r.map((c) => c.value));
+    const layout = detectGridLayout(rawValueGrid);
+
+    // Filter strictly to November & December 2026
+    const novDecCols: { date: string; colIndex: number }[] = [];
+    for (const [iso, colIdx] of layout.dateToColIndex.entries()) {
+      if (iso >= IMPORT_WINDOW_START && iso <= IMPORT_WINDOW_END) {
+        novDecCols.push({ date: iso, colIndex: colIdx });
+      }
+    }
+    novDecCols.sort((a, b) => a.date.localeCompare(b.date));
+    if (novDecCols.length === 0) continue;
+
+    let tabMatchedSoldiers = 0;
+    let tabDutiesCount = 0;
+    let tabVacSoldiers = 0;
+    let tabFolgasCount = 0;
+    const tabScheduleVotes = new Map<string, number>();
+
+    for (let r = layout.dataStartRowIndex; r < tab.rows.length; r += 1) {
+      const rowCells = tab.rows[r] ?? [];
+      const rawName = String(rowCells[layout.nameColIndex]?.value ?? '').trim();
+      if (!rawName || rawName.length < 2) continue;
+      const normName = normalizeMilitaryText(rawName);
+      if (
+        normName === 'NOME' ||
+        normName === 'MILITAR' ||
+        normName === 'POSTO/GRAD' ||
+        normName === 'GRADUACAO' ||
+        normName.startsWith('TOTAL') ||
+        normName.startsWith('LEGENDA') ||
+        /^\d+$/.test(normName)
+      ) {
+        continue;
+      }
+
+      const ident = matchSoldierLabelToPersonnel(rawName, personnel, tab.title);
+      if (!ident.person) {
+        unmatchedMap.set(`${tab.title}|${normName}`, { tabTitle: tab.title, rawName });
+        continue;
+      }
+
+      const person = ident.person;
+      tabMatchedSoldiers += 1;
+
+      const personVacDates: string[] = [];
+      let seenDutyInWindow = false;
+      let capturedBaseline = false;
+
+      for (const { date, colIndex } of novDecCols) {
+        const cell = rowCells[colIndex] ?? { value: '', note: '', isBlack: false };
+        const rawVal = cell.value;
+        const textVal = String(rawVal ?? '').trim();
+
+        // 1. Black cell OR explicit FÉRIAS text -> Vacation day
+        if (cell.isBlack || isVacationText(textVal)) {
+          personVacDates.push(date);
+          continue;
+        }
+
+        // 2. Duty marker (X, SV, duty label) -> Schedule assignment
+        if (isDutyMarkerText(textVal)) {
+          seenDutyInWindow = true;
+          const suggestion = suggestScheduleAndColumn(
+            tab.title,
+            textVal,
+            cell.note,
+            person,
+            schedules
+          );
+          const voteKey = `${suggestion.scheduleId}::${suggestion.columnId}`;
+          tabScheduleVotes.set(voteKey, (tabScheduleVotes.get(voteKey) ?? 0) + 1);
+
+          duties.push({
+            tabTitle: tab.title,
+            date,
+            person,
+            rawMarker: textVal,
+            note: cell.note,
+            suggestedScheduleId: suggestion.scheduleId,
+            suggestedColumnId: suggestion.columnId,
+          });
+          tabDutiesCount += 1;
+          continue;
+        }
+
+        // 3. Numeric folga count BEFORE first Nov/Dec duty -> Baseline folga seed date
+        if (!seenDutyInWindow && !capturedBaseline) {
+          const num =
+            typeof rawVal === 'number'
+              ? rawVal
+              : /^\d+$/.test(textVal)
+              ? Number(textVal)
+              : NaN;
+          if (Number.isInteger(num) && num >= 1 && num <= 400) {
+            const seedDate = addDaysIso(date, -num);
+            if (!folgaBaselineByPerson.has(person.id)) {
+              folgaBaselineByPerson.set(person.id, {
+                person,
+                tabTitle: tab.title,
+                referenceDate: date,
+                folgaDaysOnRefDate: num,
+                computedFolgaSeedDate: seedDate,
+              });
+              tabFolgasCount += 1;
+            }
+            capturedBaseline = true;
+          }
+        }
+      }
+
+      if (personVacDates.length > 0) {
+        const existing = vacationsByPerson.get(person.id);
+        if (existing) {
+          existing.dates.push(...personVacDates);
+        } else {
+          vacationsByPerson.set(person.id, {
+            person,
+            tabTitle: tab.title,
+            dates: personVacDates,
+          });
+          tabVacSoldiers += 1;
+        }
+      }
+    }
+
+    // Pick most common schedule/column vote for this tab
+    let defaultScheduleId = schedules[0]?.id ?? '';
+    let defaultColumnId = schedules[0]?.columns[0]?.id ?? '';
+    let topVotes = -1;
+    for (const [k, count] of tabScheduleVotes.entries()) {
+      if (count > topVotes) {
+        topVotes = count;
+        const [sid, cid] = k.split('::');
+        defaultScheduleId = sid;
+        defaultColumnId = cid;
+      }
+    }
+    if (topVotes <= 0 && schedules.length > 0) {
+      const dummyPerson: PersonnelProfile = {
+        id: '',
+        fullName: '',
+        warName: '',
+        rank: inferRankHintFromTabTitle(tab.title),
+        company: '',
+        normalizedKey: '',
+        active: true,
+      };
+      const sug = suggestScheduleAndColumn(tab.title, '', '', dummyPerson, schedules);
+      defaultScheduleId = sug.scheduleId;
+      defaultColumnId = sug.columnId;
+    }
+
+    tabsSummary.push({
+      tabTitle: tab.title,
+      datesFoundCount: novDecCols.length,
+      matchedSoldiersCount: tabMatchedSoldiers,
+      dutiesCount: tabDutiesCount,
+      vacationSoldiersCount: tabVacSoldiers,
+      folgasCount: tabFolgasCount,
+      defaultScheduleId,
+      defaultColumnId,
+    });
+  }
+
+  const vacations: ImportedVacationEntry[] = [];
+  for (const item of vacationsByPerson.values()) {
+    const intervals = groupContiguousDates(item.dates);
+    if (intervals.length === 0) continue;
+    vacations.push({
+      person: item.person,
+      tabTitle: item.tabTitle,
+      periods: intervals.map((iv, idx) => ({
+        id: `fer_${iv.startDate}_${iv.endDate}_${idx}`,
+        startDate: iv.startDate,
+        endDate: iv.endDate,
+        scope: 'all',
+        reason: 'Férias',
+        type: 'vacation',
+      })),
+    });
+  }
+
+  return {
+    fileName,
+    fileFormat,
+    tabs: tabsSummary,
+    duties,
+    vacations,
+    folgaBaselines: Array.from(folgaBaselineByPerson.values()),
+    unmatchedNames: Array.from(unmatchedMap.values()),
+  };
+}
+
+/** Parses a local or Drive-downloaded `.xlsx` ArrayBuffer for Nov & Dec 2026 SV, folgas, and black-cell vacations */
+export async function parseNovDec2026FromExcelBuffer(
+  buffer: ArrayBuffer,
+  fileName: string,
+  personnel: PersonnelProfile[],
+  schedules: ScheduleModel[]
+): Promise<SpreadsheetNovDecImportPreview> {
+  const ExcelJSLib = await loadExcelJS();
+  const workbook = new ExcelJSLib.Workbook();
+  await workbook.xlsx.load(buffer);
+
+  const parsedTabs: ParsedTabGrid[] = [];
+  for (const ws of workbook.worksheets) {
+    if (!isFolgaCandidateTab(ws.name)) continue;
+    const maxRow = Math.min(ws.rowCount || 0, 300);
+    const maxCol = Math.min(ws.columnCount || 0, 420);
+    if (maxRow < 2 || maxCol < 2) continue;
+
+    const rows: ParsedTabGrid['rows'] = [];
+    for (let r = 1; r <= maxRow; r += 1) {
+      const row = ws.getRow(r);
+      const rowArr: { value: unknown; note: string; isBlack: boolean }[] = [];
+      for (let c = 1; c <= maxCol; c += 1) {
+        const cell = row.getCell(c);
+        rowArr.push({
+          value: extractExcelCellRawValue(cell.value),
+          note: extractExcelCellNote(cell),
+          isBlack: isExcelCellBlackFill(cell),
+        });
+      }
+      rows.push(rowArr);
+    }
+    parsedTabs.push({ title: ws.name, rows });
+  }
+
+  return analyzeParsedTabsForNovDec2026(fileName, 'xlsx', parsedTabs, personnel, schedules);
+}
+
+/**
+ * Fetches the linked workbook (`1jBjur4nCx9KN-SzaXZiL3c6CRZ00po_7`) directly from Google Drive / Sheets
+ * and extracts strictly November & December 2026 duties (SV), baseline folgas, and black-shaded Férias.
+ */
+export async function importNovDec2026FromLinkedSpreadsheet(
+  accessToken: string,
+  personnel: PersonnelProfile[],
+  schedules: ScheduleModel[]
+): Promise<SpreadsheetNovDecImportPreview> {
+  const fileMeta = await fetchDriveFileMeta(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
+
+  if (fileMeta.mimeType !== GOOGLE_SHEET_MIME) {
+    const buffer = await downloadDriveExcelBuffer(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
+    return await parseNovDec2026FromExcelBuffer(buffer, fileMeta.name, personnel, schedules);
+  }
+
+  // Native Google Sheets API v4 with includeGridData=true to read cell colors (black = Férias), values & notes
+  const fields = encodeURIComponent(
+    'sheets(properties(title),data(rowData(values(effectiveValue,formattedValue,note,effectiveFormat(backgroundColor,backgroundColorStyle),userEnteredFormat(backgroundColor,backgroundColorStyle)))))'
+  );
+  const fullSheet = await sheetsFetch<{
+    sheets?: {
+      properties?: { title?: string };
+      data?: {
+        rowData?: {
+          values?: {
+            effectiveValue?: {
+              numberValue?: number;
+              stringValue?: string;
+              boolValue?: boolean;
+            };
+            formattedValue?: string;
+            note?: string;
+            effectiveFormat?: {
+              backgroundColor?: { red?: number; green?: number; blue?: number };
+              backgroundColorStyle?: {
+                rgbColor?: { red?: number; green?: number; blue?: number };
+                themeColor?: string;
+              };
+            };
+            userEnteredFormat?: {
+              backgroundColor?: { red?: number; green?: number; blue?: number };
+              backgroundColorStyle?: {
+                rgbColor?: { red?: number; green?: number; blue?: number };
+                themeColor?: string;
+              };
+            };
+          }[];
+        }[];
+      }[];
+    }[];
+  }>(`/${BACKUP_SCHEDULE_SPREADSHEET_ID}?includeGridData=true&fields=${fields}`, accessToken);
+
+  const parsedTabs: ParsedTabGrid[] = [];
+  for (const sheet of fullSheet.sheets ?? []) {
+    const title = String(sheet.properties?.title ?? '');
+    if (!isFolgaCandidateTab(title)) continue;
+    const rowData = sheet.data?.[0]?.rowData ?? [];
+    const rows: ParsedTabGrid['rows'] = rowData.slice(0, 300).map((rd) =>
+      (rd.values ?? []).slice(0, 420).map((cell) => {
+        const eff = cell.effectiveValue;
+        const val =
+          eff?.numberValue !== undefined
+            ? eff.numberValue
+            : eff?.stringValue !== undefined
+            ? eff.stringValue
+            : cell.formattedValue ?? '';
+        return {
+          value: val,
+          note: String(cell.note ?? '').trim(),
+          isBlack: isSheetsApiCellBlackFill(cell),
+        };
+      })
+    );
+    parsedTabs.push({ title, rows });
+  }
+
+  return analyzeParsedTabsForNovDec2026(
+    fileMeta.name,
+    'google_sheet',
+    parsedTabs,
+    personnel,
+    schedules
+  );
 }

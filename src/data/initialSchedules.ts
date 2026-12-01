@@ -61,33 +61,109 @@ export function slugifyId(input: string, fallbackPrefix = 'escala'): string {
 }
 
 const DEFAULT_HOLIDAYS: Record<string, string> = {
-  '2026-11-02': 'Feriado',
+  '2026-11-02': 'Finados',
 };
+
+export function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+export function getDaysInMonth(year: number, month0: number): number {
+  return new Date(Date.UTC(year, month0 + 1, 0)).getUTCDate();
+}
+
+export function getDaysInYear(year: number): number {
+  return isLeapYear(year) ? 366 : 365;
+}
+
+function formatUtcIso(d: Date): string {
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function addUtcDays(base: Date, deltaDays: number): Date {
+  return new Date(
+    Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate() + deltaDays)
+  );
+}
+
+/** Meeus/Jones/Butcher Gregorian Easter algorithm */
+function computeEasterUtc(year: number): Date {
+  const a = year % 19;
+  const b = Math.floor(year / 100);
+  const c = year % 100;
+  const d = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31); // 3=March, 4=April
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  return new Date(Date.UTC(year, month - 1, day));
+}
+
+/** Returns official Brazilian national holidays (fixed + movable) for a given calendar year */
+export function getBrazilianNationalHolidays(year: number): Record<string, string> {
+  const easter = computeEasterUtc(year);
+  const y = String(year);
+  return {
+    [`${y}-01-01`]: 'Confraternização',
+    [formatUtcIso(addUtcDays(easter, -48))]: 'Carnaval',
+    [formatUtcIso(addUtcDays(easter, -47))]: 'Carnaval',
+    [formatUtcIso(addUtcDays(easter, -2))]: 'Sexta-Feira Santa',
+    [`${y}-04-21`]: 'Tiradentes',
+    [`${y}-05-01`]: 'Dia do Trabalho',
+    [formatUtcIso(addUtcDays(easter, 60))]: 'Corpus Christi',
+    [`${y}-09-07`]: 'Independência',
+    [`${y}-10-12`]: 'N. Sra. Aparecida',
+    [`${y}-11-02`]: 'Finados',
+    [`${y}-11-15`]: 'Proclamação da Rep.',
+    [`${y}-11-20`]: 'Consciência Negra',
+    [`${y}-12-25`]: 'Natal',
+  };
+}
 
 export function generateDateRangeEntries(
   scheduleId: string,
   startIso: string,
   endIso: string,
   columnIds: string[],
-  holidays: Record<string, string> = {}
+  holidays: Record<string, string> = {},
+  includeNationalHolidays = true
 ): ScheduleEntry[] {
-  const start = parseIsoDateLocal(startIso);
-  const end = parseIsoDateLocal(endIso);
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start > end) {
+  const [sy, sm, sd] = startIso.split('-').map(Number);
+  const [ey, em, ed] = endIso.split('-').map(Number);
+  if (!sy || !sm || !sd || !ey || !em || !ed) return [];
+
+  const startUtc = new Date(Date.UTC(sy, sm - 1, sd));
+  const endUtc = new Date(Date.UTC(ey, em - 1, ed));
+  if (Number.isNaN(startUtc.getTime()) || Number.isNaN(endUtc.getTime()) || startUtc > endUtc) {
     return [];
   }
 
+  const holidayMap: Record<string, string> = {};
+  if (includeNationalHolidays) {
+    for (let yr = startUtc.getUTCFullYear(); yr <= endUtc.getUTCFullYear(); yr += 1) {
+      Object.assign(holidayMap, getBrazilianNationalHolidays(yr));
+    }
+  }
+  Object.assign(holidayMap, holidays);
+
   const results: ScheduleEntry[] = [];
-  const cursor = new Date(start);
+  let cursor = startUtc;
   let guard = 0;
 
-  while (cursor <= end && guard < 120) {
-    const y = cursor.getFullYear();
-    const m = String(cursor.getMonth() + 1).padStart(2, '0');
-    const d = String(cursor.getDate()).padStart(2, '0');
-    const dateIso = `${y}-${m}-${d}`;
-    const dow = DAYS_PT[cursor.getDay()] ?? 'Seg';
-    const holidayLabel = holidays[dateIso] ?? '';
+  // Support up to 2 full years (732 days) with zero DST drift or skipped days
+  while (cursor <= endUtc && guard < 732) {
+    const dateIso = formatUtcIso(cursor);
+    const dow = DAYS_PT[cursor.getUTCDay()] ?? 'Seg';
+    const holidayLabel = holidayMap[dateIso] ?? '';
     const isWeekend = dow === 'Sáb' || dow === 'Dom';
 
     const assignments: Record<string, string> = {};
@@ -105,11 +181,46 @@ export function generateDateRangeEntries(
       notes: '',
     });
 
-    cursor.setDate(cursor.getDate() + 1);
+    cursor = addUtcDays(cursor, 1);
     guard += 1;
   }
 
   return results;
+}
+
+export function generateCalendarYearEntries(
+  scheduleId: string,
+  year: number,
+  columnIds: string[],
+  holidays: Record<string, string> = {}
+): ScheduleEntry[] {
+  return generateDateRangeEntries(
+    scheduleId,
+    `${year}-01-01`,
+    `${year}-12-31`,
+    columnIds,
+    holidays,
+    true
+  );
+}
+
+export function generateCalendarMonthEntries(
+  scheduleId: string,
+  year: number,
+  month0: number,
+  columnIds: string[],
+  holidays: Record<string, string> = {}
+): ScheduleEntry[] {
+  const lastDay = getDaysInMonth(year, month0);
+  const mStr = String(month0 + 1).padStart(2, '0');
+  return generateDateRangeEntries(
+    scheduleId,
+    `${year}-${mStr}-01`,
+    `${year}-${mStr}-${String(lastDay).padStart(2, '0')}`,
+    columnIds,
+    holidays,
+    true
+  );
 }
 
 // --- Structures & Dates (01 nov – 01 dez) of all 6 Battalion Schedules (No Pre-filled Soldier Names) ---

@@ -2,6 +2,7 @@ import { lookupOfficialSeniorityOrder } from '../data/battalionPersonnel';
 import { getDayOfWeekPt } from '../data/initialSchedules';
 import type {
   ActiveEventCode,
+  BlockedPeriod,
   CalendarDayOverride,
   DayOfWeek,
   ImportPreviewItem,
@@ -745,6 +746,9 @@ export function buildImportMergePlan(
       warName,
       rank,
       company,
+      ...(typeof raw.seniorityOrder === 'number' && Number.isFinite(raw.seniorityOrder)
+        ? { seniorityOrder: raw.seniorityOrder }
+        : {}),
     };
 
     const existing = findMatchingPersonnel(candidate, existingPersonnel);
@@ -754,14 +758,23 @@ export function buildImportMergePlan(
     }
 
     const diffs: string[] = [];
-    if (candidate.fullName.length > existing.fullName.length && candidate.fullName !== existing.fullName) {
+    if (candidate.fullName !== existing.fullName) {
       diffs.push(`Nome: ${existing.fullName} → ${candidate.fullName}`);
+    }
+    if (candidate.warName !== existing.warName) {
+      diffs.push(`Guerra: ${existing.warName} → ${candidate.warName}`);
     }
     if (candidate.rank && candidate.rank !== existing.rank) {
       diffs.push(`Grad.: ${existing.rank || '—'} → ${candidate.rank}`);
     }
     if (candidate.company && candidate.company !== existing.company) {
       diffs.push(`Cia: ${existing.company || '—'} → ${candidate.company}`);
+    }
+    if (
+      candidate.seniorityOrder !== undefined &&
+      candidate.seniorityOrder !== existing.seniorityOrder
+    ) {
+      diffs.push(`Ant.: #${existing.seniorityOrder ?? '—'} → #${candidate.seniorityOrder}`);
     }
 
     if (diffs.length > 0) {
@@ -902,10 +915,67 @@ export function getEffectiveScaleMode(person: Pick<PersonnelProfile, 'scaleMode'
   return person.scaleMode ?? 'both';
 }
 
+export function isVacationPeriod(bp: Pick<BlockedPeriod, 'type' | 'reason'>): boolean {
+  if (bp.type === 'vacation') return true;
+  return normalizeMilitaryText(bp.reason || '').includes('FERIAS');
+}
+
+export function getPersonVacationPeriods(
+  person: Pick<PersonnelProfile, 'blockedPeriods'>
+): BlockedPeriod[] {
+  return (person.blockedPeriods ?? []).filter((bp) => isVacationPeriod(bp));
+}
+
+export function formatIsoDateBrShort(dateIso: string): string {
+  const parts = dateIso.split('-');
+  if (parts.length !== 3) return dateIso;
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
+export function getActiveVacationForDate(
+  person: Pick<PersonnelProfile, 'blockedPeriods'>,
+  dateIso: string
+): BlockedPeriod | null {
+  if (!dateIso) return null;
+  for (const bp of person.blockedPeriods ?? []) {
+    if (isVacationPeriod(bp) && dateIso >= bp.startDate && dateIso <= bp.endDate) {
+      return bp;
+    }
+  }
+  return null;
+}
+
 export function isPersonEligibleForScale(
-  person: Pick<PersonnelProfile, 'scaleMode'>,
-  isRedScale: boolean
-): { eligible: boolean; reason?: string } {
+  person: Pick<PersonnelProfile, 'scaleMode' | 'blockedPeriods'>,
+  isRedScale: boolean,
+  targetDateIso?: string
+): { eligible: boolean; isVacation?: boolean; reason?: string; vacationPeriod?: BlockedPeriod } {
+  if (targetDateIso && person.blockedPeriods && person.blockedPeriods.length > 0) {
+    for (const bp of person.blockedPeriods) {
+      if (targetDateIso < bp.startDate || targetDateIso > bp.endDate) continue;
+      const scopeMatches =
+        bp.scope === 'all' ||
+        (bp.scope === 'red' && isRedScale) ||
+        (bp.scope === 'black' && !isRedScale);
+      if (!scopeMatches) continue;
+      if (isVacationPeriod(bp)) {
+        return {
+          eligible: false,
+          isVacation: true,
+          vacationPeriod: bp,
+          reason: `Férias (${formatIsoDateBrShort(bp.startDate)} a ${formatIsoDateBrShort(bp.endDate)})`,
+        };
+      }
+      return {
+        eligible: false,
+        isVacation: false,
+        reason: bp.reason
+          ? `${bp.reason} (${formatIsoDateBrShort(bp.startDate)} a ${formatIsoDateBrShort(bp.endDate)})`
+          : 'Indisponível no período',
+      };
+    }
+  }
+
   const mode = getEffectiveScaleMode(person);
   if (mode === 'both') return { eligible: true };
   if (mode === 'none') {
@@ -1149,7 +1219,7 @@ export function buildDynamicMatrix(params: {
             code: 'M',
             source: 'mission',
             label: mission.title,
-            detail: mission.location || 'Missão oficial',
+            detail: mission.notes || '',
             shortLabel: 'M',
             missionId: mission.id,
           });
@@ -1255,26 +1325,50 @@ export function buildDynamicMatrix(params: {
     let missionDays = 0;
     let restDays = 0;
     let currentRestDays: number | null = null;
+    let vacationDays = 0;
     let blockedDays = 0;
     let engagedDays = 0;
     let unregisteredDays = 0;
     const distinctMissionIds = new Set<string>();
 
-    let lastDutyDate: string | null = lastDutyBeforePeriodByPerson.get(person.id) ?? null;
+    const entryLastBefore = lastDutyBeforePeriodByPerson.get(person.id) ?? null;
+    const seedBefore =
+      person.folgaSeedDate && (!startDate || person.folgaSeedDate < startDate)
+        ? person.folgaSeedDate
+        : null;
+    let lastDutyDate: string | null =
+      entryLastBefore && seedBefore
+        ? entryLastBefore > seedBefore
+          ? entryLastBefore
+          : seedBefore
+        : entryLastBefore ?? seedBefore;
 
     for (const d of dates) {
       const rawDayEvents = personEventsMap?.get(d.date) ?? [];
       if (rawDayEvents.length === 0) {
-        const eligibility = isPersonEligibleForScale(person, d.isRedScale);
+        const eligibility = isPersonEligibleForScale(person, d.isRedScale, d.date);
         if (!eligibility.eligible) {
-          cellsByDate[d.date] = {
-            date: d.date,
-            primaryCode: 'X',
-            codes: [],
-            events: [],
-            blockedReason: eligibility.reason,
-          };
-          blockedDays += 1;
+          if (eligibility.isVacation) {
+            cellsByDate[d.date] = {
+              date: d.date,
+              primaryCode: 'F',
+              codes: [],
+              events: [],
+              displayLabel: 'FÉR',
+              isVacation: true,
+              blockedReason: eligibility.reason,
+            };
+            vacationDays += 1;
+          } else {
+            cellsByDate[d.date] = {
+              date: d.date,
+              primaryCode: 'X',
+              codes: [],
+              events: [],
+              blockedReason: eligibility.reason,
+            };
+            blockedDays += 1;
+          }
         } else if (lastDutyDate) {
           const restNum = diffIsoDays(d.date, lastDutyDate);
           cellsByDate[d.date] = {
@@ -1362,6 +1456,7 @@ export function buildDynamicMatrix(params: {
         missionCount: distinctMissionIds.size,
         restDays,
         currentRestDays,
+        vacationDays,
         blockedDays,
         engagedDays,
         unregisteredDays,
@@ -1515,12 +1610,38 @@ export function computeRestOrderCandidates(params: {
         if (matchScore === 0) continue;
       }
 
-      const eligibility = isPersonEligibleForScale(person, isRedScale);
+      const eligibility = isPersonEligibleForScale(person, isRedScale, targetDate);
       const busyReason = busyReasonByPerson.get(person.id);
-      const lastDutyDate = lastSameScaleDateByPerson.get(person.id) ?? null;
-      const lastDutyLabel = lastSameScaleLabelByPerson.get(person.id) ?? null;
-      const lastAnyDutyDate = lastAnyDutyDateByPerson.get(person.id) ?? null;
-      const lastAnyDutyLabel = lastAnyDutyLabelByPerson.get(person.id) ?? null;
+      const entryLastSame = lastSameScaleDateByPerson.get(person.id) ?? null;
+      const entryLastAny = lastAnyDutyDateByPerson.get(person.id) ?? null;
+      const seedDate =
+        person.folgaSeedDate && person.folgaSeedDate < targetDate ? person.folgaSeedDate : null;
+
+      const lastDutyDate =
+        entryLastSame && seedDate
+          ? entryLastSame > seedDate
+            ? entryLastSame
+            : seedDate
+          : entryLastSame ?? seedDate;
+      const lastDutyLabel =
+        lastDutyDate && lastDutyDate === entryLastSame
+          ? lastSameScaleLabelByPerson.get(person.id) ?? null
+          : lastDutyDate
+          ? 'Folga da planilha'
+          : null;
+      const lastAnyDutyDate =
+        entryLastAny && seedDate
+          ? entryLastAny > seedDate
+            ? entryLastAny
+            : seedDate
+          : entryLastAny ?? seedDate;
+      const lastAnyDutyLabel =
+        lastAnyDutyDate && lastAnyDutyDate === entryLastAny
+          ? lastAnyDutyLabelByPerson.get(person.id) ?? null
+          : lastAnyDutyDate
+          ? 'Folga da planilha'
+          : null;
+
       // Exact full days off between lastDutyDate and targetDate (e.g. duty Day 10 -> target Day 14 = 3 full rest days)
       const daysSinceLastDuty = lastDutyDate
         ? Math.max(0, diffIsoDays(targetDate, lastDutyDate) - 1)
@@ -1531,6 +1652,7 @@ export function computeRestOrderCandidates(params: {
         candidate: {
           person,
           eligibleForScale: eligibility.eligible,
+          isOnVacation: Boolean(eligibility.isVacation),
           ineligibleReason: eligibility.reason,
           busyOnTargetDate: Boolean(busyReason),
           busyReason,

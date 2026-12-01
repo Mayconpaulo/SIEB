@@ -297,10 +297,13 @@ export async function createScheduleModel(
   }
 
   try {
-    const batch = writeBatch(db);
+    const firstChunk = initialEntries.slice(0, 350);
+    const remainingEntries = initialEntries.slice(350);
+
+    const firstBatch = writeBatch(db);
     const scheduleRef = doc(db, 'schedules', schedule.id);
 
-    batch.set(scheduleRef, {
+    firstBatch.set(scheduleRef, {
       id: schedule.id,
       name: schedule.name.trim().slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN),
       shortCode: schedule.shortCode.trim().slice(0, BLUEPRINT_LIMITS.MAX_SHORT_CODE_LEN),
@@ -312,9 +315,9 @@ export async function createScheduleModel(
       updatedAt: serverTimestamp(),
     });
 
-    for (const entry of initialEntries) {
+    for (const entry of firstChunk) {
       const entryRef = doc(db, 'schedules', schedule.id, 'entries', entry.date);
-      batch.set(entryRef, {
+      firstBatch.set(entryRef, {
         scheduleId: schedule.id,
         date: entry.date,
         dayOfWeek: entry.dayOfWeek,
@@ -326,21 +329,57 @@ export async function createScheduleModel(
       });
     }
 
-    const logId = createAuditLogId();
-    batch.set(doc(db, 'audit_logs', logId), {
-      action: 'create_schedule',
-      scheduleId: schedule.id,
-      scheduleName: schedule.name.trim().slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN),
-      summary: `Nova escala criada com ${cleanCols.length} função(ões)`,
-      details: `Colunas: ${cleanCols.map((c) => c.label).join(', ')} (${initialEntries.length} datas iniciais).`.slice(
-        0,
-        BLUEPRINT_LIMITS.MAX_DETAILS_LEN
-      ),
-      actorLabel: 'Administrador',
-      createdAt: serverTimestamp(),
-    });
+    if (remainingEntries.length === 0) {
+      const logId = createAuditLogId();
+      firstBatch.set(doc(db, 'audit_logs', logId), {
+        action: 'create_schedule',
+        scheduleId: schedule.id,
+        scheduleName: schedule.name.trim().slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN),
+        summary: `Nova escala criada com ${cleanCols.length} função(ões)`,
+        details: `Colunas: ${cleanCols.map((c) => c.label).join(', ')} (${initialEntries.length} datas iniciais).`.slice(
+          0,
+          BLUEPRINT_LIMITS.MAX_DETAILS_LEN
+        ),
+        actorLabel: 'Administrador',
+        createdAt: serverTimestamp(),
+      });
+    }
 
-    await batch.commit();
+    await firstBatch.commit();
+
+    for (let i = 0; i < remainingEntries.length; i += 350) {
+      const chunk = remainingEntries.slice(i, i + 350);
+      const batch = writeBatch(db);
+      for (const entry of chunk) {
+        const entryRef = doc(db, 'schedules', schedule.id, 'entries', entry.date);
+        batch.set(entryRef, {
+          scheduleId: schedule.id,
+          date: entry.date,
+          dayOfWeek: entry.dayOfWeek,
+          isRedScale: entry.isRedScale,
+          holidayLabel: entry.holidayLabel.slice(0, BLUEPRINT_LIMITS.MAX_HOLIDAY_LEN),
+          assignments: sanitizeAssignments(entry.assignments),
+          notes: entry.notes.slice(0, BLUEPRINT_LIMITS.MAX_NOTES_LEN),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (i + 350 >= remainingEntries.length) {
+        const logId = createAuditLogId();
+        batch.set(doc(db, 'audit_logs', logId), {
+          action: 'create_schedule',
+          scheduleId: schedule.id,
+          scheduleName: schedule.name.trim().slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN),
+          summary: `Nova escala criada com ${cleanCols.length} função(ões)`,
+          details: `Colunas: ${cleanCols.map((c) => c.label).join(', ')} (${initialEntries.length} datas iniciais).`.slice(
+            0,
+            BLUEPRINT_LIMITS.MAX_DETAILS_LEN
+          ),
+          actorLabel: 'Administrador',
+          createdAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `schedules/${schedule.id}`);
   }
@@ -399,16 +438,23 @@ export async function deleteScheduleModel(
   await verifyServerAdminToken(adminToken);
 
   try {
-    // Delete child entries first, then parent schedule, and record immutable audit log
+    // Delete child entries in safe chunks of 350, then parent schedule + immutable audit log
     const entriesSnap = await getDocs(
       query(collection(db, 'schedules', schedule.id, 'entries'), where('scheduleId', '==', schedule.id))
     );
-    const batch = writeBatch(db);
-    entriesSnap.docs.forEach((d) => batch.delete(d.ref));
-    batch.delete(doc(db, 'schedules', schedule.id));
+    const docsToDelete = entriesSnap.docs;
+    for (let i = 0; i < docsToDelete.length; i += 350) {
+      const chunk = docsToDelete.slice(i, i + 350);
+      const delBatch = writeBatch(db);
+      chunk.forEach((d) => delBatch.delete(d.ref));
+      await delBatch.commit();
+    }
+
+    const finalBatch = writeBatch(db);
+    finalBatch.delete(doc(db, 'schedules', schedule.id));
 
     const logId = createAuditLogId();
-    batch.set(doc(db, 'audit_logs', logId), {
+    finalBatch.set(doc(db, 'audit_logs', logId), {
       action: 'delete_schedule',
       scheduleId: schedule.id,
       scheduleName: schedule.name.slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN),
@@ -418,7 +464,7 @@ export async function deleteScheduleModel(
       createdAt: serverTimestamp(),
     });
 
-    await batch.commit();
+    await finalBatch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `schedules/${schedule.id}`);
   }
@@ -435,41 +481,60 @@ export async function saveEntriesBatch(
 ): Promise<void> {
   await verifyServerAdminToken(adminToken);
 
+  const validEntries = entriesToSave.filter((e) => BLUEPRINT_LIMITS.DATE_REGEX.test(e.date));
+  const validDeletes = deletedDates.filter((d) => BLUEPRINT_LIMITS.DATE_REGEX.test(d));
+
+  type EntryOp =
+    | { kind: 'set'; entry: ScheduleEntry }
+    | { kind: 'delete'; dateId: string };
+
+  const ops: EntryOp[] = [
+    ...validEntries.map((entry): EntryOp => ({ kind: 'set', entry })),
+    ...validDeletes.map((dateId): EntryOp => ({ kind: 'delete', dateId })),
+  ];
+
   try {
-    const batch = writeBatch(db);
+    const CHUNK_SIZE = 350;
+    const totalChunks = Math.max(1, Math.ceil(ops.length / CHUNK_SIZE));
 
-    for (const entry of entriesToSave) {
-      if (!BLUEPRINT_LIMITS.DATE_REGEX.test(entry.date)) continue;
-      const entryRef = doc(db, 'schedules', schedule.id, 'entries', entry.date);
-      batch.set(entryRef, {
-        scheduleId: schedule.id,
-        date: entry.date,
-        dayOfWeek: entry.dayOfWeek || getDayOfWeekPt(entry.date),
-        isRedScale: Boolean(entry.isRedScale),
-        holidayLabel: entry.holidayLabel.trim().slice(0, BLUEPRINT_LIMITS.MAX_HOLIDAY_LEN),
-        assignments: sanitizeAssignments(entry.assignments),
-        notes: entry.notes.trim().slice(0, BLUEPRINT_LIMITS.MAX_NOTES_LEN),
-        updatedAt: serverTimestamp(),
-      });
+    for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx += 1) {
+      const chunk = ops.slice(chunkIdx * CHUNK_SIZE, (chunkIdx + 1) * CHUNK_SIZE);
+      const batch = writeBatch(db);
+
+      for (const op of chunk) {
+        if (op.kind === 'set') {
+          const entry = op.entry;
+          const entryRef = doc(db, 'schedules', schedule.id, 'entries', entry.date);
+          batch.set(entryRef, {
+            scheduleId: schedule.id,
+            date: entry.date,
+            dayOfWeek: entry.dayOfWeek || getDayOfWeekPt(entry.date),
+            isRedScale: Boolean(entry.isRedScale),
+            holidayLabel: entry.holidayLabel.trim().slice(0, BLUEPRINT_LIMITS.MAX_HOLIDAY_LEN),
+            assignments: sanitizeAssignments(entry.assignments),
+            notes: entry.notes.trim().slice(0, BLUEPRINT_LIMITS.MAX_NOTES_LEN),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.delete(doc(db, 'schedules', schedule.id, 'entries', op.dateId));
+        }
+      }
+
+      if (chunkIdx === totalChunks - 1) {
+        const logId = createAuditLogId();
+        batch.set(doc(db, 'audit_logs', logId), {
+          action: auditAction,
+          scheduleId: schedule.id,
+          scheduleName: schedule.name.slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN),
+          summary: summary.slice(0, BLUEPRINT_LIMITS.MAX_SUMMARY_LEN),
+          details: details.slice(0, BLUEPRINT_LIMITS.MAX_DETAILS_LEN),
+          actorLabel: 'Administrador',
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
     }
-
-    for (const dateId of deletedDates) {
-      if (!BLUEPRINT_LIMITS.DATE_REGEX.test(dateId)) continue;
-      batch.delete(doc(db, 'schedules', schedule.id, 'entries', dateId));
-    }
-
-    const logId = createAuditLogId();
-    batch.set(doc(db, 'audit_logs', logId), {
-      action: auditAction,
-      scheduleId: schedule.id,
-      scheduleName: schedule.name.slice(0, BLUEPRINT_LIMITS.MAX_NAME_LEN),
-      summary: summary.slice(0, BLUEPRINT_LIMITS.MAX_SUMMARY_LEN),
-      details: details.slice(0, BLUEPRINT_LIMITS.MAX_DETAILS_LEN),
-      actorLabel: 'Administrador',
-      createdAt: serverTimestamp(),
-    });
-
-    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `schedules/${schedule.id}/entries`);
   }
