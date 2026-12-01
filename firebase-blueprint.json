@@ -165,6 +165,10 @@
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
           "description": "Data base do último serviço anterior ao período importado da planilha para manter a contagem exata de folgas."
         },
+        "importedDutyDates": {
+          "type": "array",
+          "description": "Datas ISO (YYYY-MM-DD) importadas da planilha de folga em que o militar esteve de serviço sem especificação da função (até 120 datas)."
+        },
         "assignedScheduleIds": {
           "type": "array",
           "description": "IDs das escalas específicas às quais este militar pertence (sobrescreve a classificação automática por graduação; até 20 escalas)."

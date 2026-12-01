@@ -1137,6 +1137,8 @@ export function buildDynamicMatrix(params: {
     return list;
   };
 
+  const scheduleRealDutyKeys = new Set<string>();
+
   // Source A: Official Duty Schedules (P = Black Scale, V = Red Scale)
   for (const schedule of schedules) {
     if (targetScheduleId && schedule.id !== targetScheduleId) continue;
@@ -1175,6 +1177,7 @@ export function buildDynamicMatrix(params: {
           continue;
         }
 
+        scheduleRealDutyKeys.add(`${matched.id}|${entry.date}`);
         const colLabel = colLabelById.get(colId) ?? colId;
         const list = ensureEvents(matched.id, entry.date);
         // Prevent duplicate identical event on same schedule+column+date
@@ -1202,6 +1205,40 @@ export function buildDynamicMatrix(params: {
               : {}),
           });
         }
+      }
+    }
+  }
+
+  // Source A2: Generic Duty Dates Imported from Folga Spreadsheet (SV without specifying which service)
+  for (const person of personnel) {
+    const importedDates = person.importedDutyDates;
+    if (!importedDates || importedDates.length === 0) continue;
+
+    for (const dutyDate of importedDates) {
+      if (startDate && dutyDate < startDate) {
+        const prev = lastDutyBeforePeriodByPerson.get(person.id);
+        if (!prev || dutyDate > prev) {
+          lastDutyBeforePeriodByPerson.set(person.id, dutyDate);
+        }
+        continue;
+      }
+
+      if (!dateSet.has(dutyDate)) continue;
+      // Real named duty in a schedule table always takes precedence on the same date
+      if (scheduleRealDutyKeys.has(`${person.id}|${dutyDate}`)) continue;
+
+      const scaleInfo = resolveDayScaleInfo(dutyDate, calendarDays, entriesBySchedule);
+      const code: 'P' | 'V' = scaleInfo.isRedScale ? 'V' : 'P';
+      const list = ensureEvents(person.id, dutyDate);
+      if (!list.some((ev) => ev.isGenericImported)) {
+        list.push({
+          code,
+          source: 'schedule',
+          label: 'Planilha de Folga',
+          detail: 'Em serviço',
+          shortLabel: 'SV',
+          isGenericImported: true,
+        });
       }
     }
   }
@@ -1263,24 +1300,22 @@ export function buildDynamicMatrix(params: {
     if (targetScheduleId) {
       const customSchedules = person.assignedScheduleIds;
       const hasCustomAssignment = Boolean(customSchedules && customSchedules.length > 0);
+      const assignedHere = everAssignedInTargetSchedule.has(person.id);
       if (hasCustomAssignment) {
         const explicitlyHere = customSchedules!.includes(targetScheduleId);
-        if (!explicitlyHere && !hasHistoryInPeriod) {
+        if (!explicitlyHere && !assignedHere) {
           return false;
         }
-      } else {
-        const assignedHere = everAssignedInTargetSchedule.has(person.id);
-        if (!assignedHere) {
-          if (scheduleInferredRanks && scheduleInferredRanks.length > 0) {
-            const normRank = normalizeRankLabel(person.rank);
-            const rankMatches =
-              scheduleInferredRanks.includes(person.rank) ||
-              (Boolean(normRank) && scheduleInferredRanks.includes(normRank));
-            if (!rankMatches) return false;
-          } else if (everAssignedInTargetSchedule.size > 0) {
-            // For mixed/custom schedules that already have assigned personnel, focus on them
-            return false;
-          }
+      } else if (!assignedHere) {
+        if (scheduleInferredRanks && scheduleInferredRanks.length > 0) {
+          const normRank = normalizeRankLabel(person.rank);
+          const rankMatches =
+            scheduleInferredRanks.includes(person.rank) ||
+            (Boolean(normRank) && scheduleInferredRanks.includes(normRank));
+          if (!rankMatches) return false;
+        } else if (everAssignedInTargetSchedule.size > 0) {
+          // For mixed/custom schedules that already have assigned personnel, focus on them
+          return false;
         }
       }
     }
@@ -1531,6 +1566,8 @@ export function computeRestOrderCandidates(params: {
   const sameScaleCountByPerson = new Map<string, number>();
   const busyReasonByPerson = new Map<string, string>();
 
+  const realDutyByPersonDate = new Set<string>();
+
   for (const [schedId, entries] of Object.entries(entriesBySchedule)) {
     for (const entry of entries) {
       const override = calendarDays?.[entry.date];
@@ -1542,6 +1579,7 @@ export function computeRestOrderCandidates(params: {
         const matched = findMatchingPersonnel(effective, activePool);
         if (!matched) continue;
 
+        realDutyByPersonDate.add(`${matched.id}|${entry.date}`);
         const dutyLabel = colLabelByKey.get(`${schedId}::${colId}`) ?? colId;
 
         if (entry.date === targetDate) {
@@ -1567,6 +1605,43 @@ export function computeRestOrderCandidates(params: {
               lastSameScaleDateByPerson.set(matched.id, entry.date);
               lastSameScaleLabelByPerson.set(matched.id, dutyLabel);
             }
+          }
+        }
+      }
+    }
+  }
+
+  // Include generic SV dates imported from folga spreadsheet (without specifying which service)
+  for (const person of activePool) {
+    const importedDates = person.importedDutyDates;
+    if (!importedDates || importedDates.length === 0) continue;
+
+    for (const dutyDate of importedDates) {
+      if (realDutyByPersonDate.has(`${person.id}|${dutyDate}`)) continue;
+
+      if (dutyDate === targetDate) {
+        if (!busyReasonByPerson.has(person.id)) {
+          busyReasonByPerson.set(person.id, 'Em serviço');
+        }
+        continue;
+      }
+
+      if (dutyDate < targetDate) {
+        const dayIsRed = resolveDayScaleInfo(dutyDate, calendarDays, entriesBySchedule).isRedScale;
+        const prevAny = lastAnyDutyDateByPerson.get(person.id);
+        if (!prevAny || dutyDate > prevAny) {
+          lastAnyDutyDateByPerson.set(person.id, dutyDate);
+          lastAnyDutyLabelByPerson.set(person.id, 'Em serviço');
+        }
+        if (dayIsRed === isRedScale) {
+          sameScaleCountByPerson.set(
+            person.id,
+            (sameScaleCountByPerson.get(person.id) ?? 0) + 1
+          );
+          const prevSame = lastSameScaleDateByPerson.get(person.id);
+          if (!prevSame || dutyDate > prevSame) {
+            lastSameScaleDateByPerson.set(person.id, dutyDate);
+            lastSameScaleLabelByPerson.set(person.id, 'Em serviço');
           }
         }
       }

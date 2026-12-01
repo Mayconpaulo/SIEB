@@ -1,12 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import { ArrowUpRight, Search, Umbrella, X } from 'lucide-react';
-import { formatFullDatePt } from '../data/initialSchedules';
+import { formatFullDatePt, getDayOfWeekPt } from '../data/initialSchedules';
 import {
   formatIsoDateBrShort,
   formatPersonnelDisplay,
   getPersonVacationPeriods,
   parseDutyCell,
+  resolveDayScaleInfo,
 } from '../lib/matrixEngine';
 import { STAGGER_CONTAINER, STAGGER_ITEM } from '../lib/motion';
 import type { PersonnelProfile, ScheduleEntry, ScheduleModel } from '../types/schedule';
@@ -34,6 +35,7 @@ interface DutyMatch {
   holidayLabel: string;
   columnLabel: string;
   rawValue: string;
+  isGenericImported?: boolean;
 }
 
 function normalizeText(v: string): string {
@@ -112,9 +114,48 @@ export const SoldierSearchView: React.FC<SoldierSearchViewProps> = ({
       }
     }
 
+    // Include generic SV dates imported from the folga spreadsheet (only when no specific service is recorded on that date)
+    if (scheduleFilter === 'all') {
+      const coveredDateByName = new Set(
+        results.map((r) => `${r.date}|${normalizeText(parseDutyCell(r.rawValue).scheduledLabel || r.rawValue)}`)
+      );
+
+      for (const p of personnel) {
+        if (!p.active || !p.importedDutyDates || p.importedDutyDates.length === 0) continue;
+        const hay = normalizeText(`${p.rank} ${p.warName} ${p.fullName}`);
+        if (!hay.includes(normalized)) continue;
+        const display = formatPersonnelDisplay(p);
+        const normDisplay = normalizeText(display);
+        const normWar = normalizeText(p.warName);
+
+        for (const dutyDate of p.importedDutyDates) {
+          if (onlyUpcoming && dutyDate < todayIso) continue;
+          const alreadyHasNamed =
+            coveredDateByName.has(`${dutyDate}|${normDisplay}`) ||
+            Array.from(coveredDateByName).some(
+              (k) => k.startsWith(`${dutyDate}|`) && k.includes(normWar)
+            );
+          if (alreadyHasNamed) continue;
+
+          const scaleInfo = resolveDayScaleInfo(dutyDate, undefined, entriesBySchedule);
+          results.push({
+            scheduleId: '__folga_import__',
+            scheduleName: 'Planilha de Folga',
+            date: dutyDate,
+            dayOfWeek: getDayOfWeekPt(dutyDate),
+            isRedScale: scaleInfo.isRedScale,
+            holidayLabel: scaleInfo.holidayLabel,
+            columnLabel: 'Em serviço',
+            rawValue: display,
+            isGenericImported: true,
+          });
+        }
+      }
+    }
+
     results.sort((a, b) => a.date.localeCompare(b.date));
     return results;
-  }, [schedules, entriesBySchedule, normalized, scheduleFilter, onlyUpcoming, todayIso]);
+  }, [schedules, entriesBySchedule, personnel, normalized, scheduleFilter, onlyUpcoming, todayIso]);
 
   // Extract a few real frequent soldier names for quick one-click lookup (only if already populated)
   const suggestedNames = useMemo(() => {
@@ -320,7 +361,7 @@ export const SoldierSearchView: React.FC<SoldierSearchViewProps> = ({
 
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                         <span className="text-xs font-medium text-[#A4B3AB]">
-                          {m.columnLabel}:
+                          {m.isGenericImported ? 'Em serviço:' : `${m.columnLabel}:`}
                         </span>
                         <span className="text-sm font-semibold text-[#F1F5F3]">
                           <DutyAssignmentBadge
@@ -340,14 +381,20 @@ export const SoldierSearchView: React.FC<SoldierSearchViewProps> = ({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => onJumpToDuty(m.scheduleId, m.date)}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-[#DFBE78] hover:text-[#F1F5F3] hover:underline underline-offset-4 whitespace-nowrap self-start sm:self-center transition-colors cursor-pointer"
-                    >
-                      <span>Ver na escala</span>
-                      <ArrowUpRight className="w-3.5 h-3.5" />
-                    </button>
+                    {m.isGenericImported ? (
+                      <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-[#13281E] border border-[#2D6248] font-mono text-[11px] font-bold text-[#8CC4A7] whitespace-nowrap self-start sm:self-center">
+                        SV
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onJumpToDuty(m.scheduleId, m.date)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#DFBE78] hover:text-[#F1F5F3] hover:underline underline-offset-4 whitespace-nowrap self-start sm:self-center transition-colors cursor-pointer"
+                      >
+                        <span>Ver na escala</span>
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </motion.div>
                 );
               })}

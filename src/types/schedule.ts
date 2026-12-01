@@ -69,6 +69,7 @@ export interface PersonnelProfile {
   scaleMode?: PersonnelScaleMode; // Defaults to 'both' when omitted on legacy records
   blockedPeriods?: BlockedPeriod[]; // Specific date intervals (férias or blocks) where soldier cannot pull duty
   folgaSeedDate?: string; // Implied last duty date (YYYY-MM-DD) imported from spreadsheet baseline folga
+  importedDutyDates?: string[]; // Generic duty dates (YYYY-MM-DD) imported from folga spreadsheet without specific service name
   assignedScheduleIds?: string[]; // Explicit schedule IDs this soldier belongs to (overrides default rank grouping)
   createdAt?: string;
   updatedAt?: string;
@@ -112,6 +113,7 @@ export interface MatrixDayEvent {
   isSwap?: boolean;
   scheduledLabel?: string;
   substituteLabel?: string;
+  isGenericImported?: boolean;
 }
 
 export interface MatrixCellData {

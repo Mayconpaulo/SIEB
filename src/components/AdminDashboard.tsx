@@ -3549,7 +3549,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         onActionError={handleActionError}
       />
 
-      {/* Nov/Dec 2026 Spreadsheet Import Modal (SV, Folgas & Férias em preto) */}
+      {/* Nov/Dec 2026 Spreadsheet Import Modal (Folga, SV genérico & Férias em preto) */}
       <SpreadsheetNovDecImportModal
         isOpen={showSpreadsheetImportModal}
         onClose={() => setShowSpreadsheetImportModal(false)}
@@ -3558,18 +3558,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         googleAccessToken={googleAccessToken}
         onConnectGoogle={handleConnectGoogleSheets}
         onGoogleTokenExpired={() => setGoogleAccessToken(null)}
-        schedules={schedules}
-        entriesBySchedule={entriesBySchedule}
         personnel={personnel}
-        calendarDays={calendarDays}
         onImported={({ dutiesApplied, vacationsApplied, folgasApplied }) => {
-          setFilterDateFrom('');
-          setFilterDateTo('');
-          setFilterYear('2026');
-          setFilterMonth('11');
           setFeedback({
             type: 'success',
-            text: `Importação Nov/Dez 2026 concluída: ${dutiesApplied} serviço(s), ${folgasApplied} folga(s) inicial(is) e ${vacationsApplied} período(s) de férias (em preto) aplicados no sistema.`,
+            text: `Planilha de folga (Nov/Dez 2026) atualizada: ${dutiesApplied} dia(s) de serviço (SV), ${folgasApplied} folga(s) inicial(is) e ${vacationsApplied} período(s) de férias em preto. As tabelas de serviço foram mantidas em branco para novos lançamentos.`,
           });
         }}
         onActionError={handleActionError}

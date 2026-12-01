@@ -124,6 +124,21 @@ function sanitizeFolgaSeedDate(raw: unknown): string | undefined {
   return BLUEPRINT_LIMITS.DATE_REGEX.test(clean) ? clean : undefined;
 }
 
+export function sanitizeImportedDutyDates(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const clean = item.trim();
+      if (BLUEPRINT_LIMITS.DATE_REGEX.test(clean)) {
+        unique.add(clean);
+      }
+    }
+    if (unique.size >= 120) break;
+  }
+  return Array.from(unique).sort();
+}
+
 /**
  * Merges Firestore personnel records with the preloaded battalion roster when
  * the battalion roster has not yet been fully persisted to Firestore.
@@ -374,6 +389,7 @@ export function subscribeToPersonnel(
         const seniorityOrder = sanitizeSeniorityOrder(d.seniorityOrder);
         const blockedPeriods = sanitizeBlockedPeriods(d.blockedPeriods);
         const folgaSeedDate = sanitizeFolgaSeedDate(d.folgaSeedDate);
+        const importedDutyDates = sanitizeImportedDutyDates(d.importedDutyDates);
         return {
           id: snap.id,
           fullName: String(d.fullName ?? ''),
@@ -386,6 +402,7 @@ export function subscribeToPersonnel(
           scaleMode,
           ...(blockedPeriods.length > 0 ? { blockedPeriods } : {}),
           ...(folgaSeedDate ? { folgaSeedDate } : {}),
+          ...(importedDutyDates.length > 0 ? { importedDutyDates } : {}),
           ...(assignedScheduleIds.length > 0 ? { assignedScheduleIds } : {}),
           createdAt: formatTimestamp(d.createdAt),
           updatedAt: formatTimestamp(d.updatedAt),
@@ -796,6 +813,10 @@ export async function updatePersonnelProfile(
         ...(seniorityOrder !== undefined ? { seniorityOrder } : {}),
         scaleMode,
         ...(blockedPeriods.length > 0 ? { blockedPeriods } : {}),
+        ...(person.folgaSeedDate ? { folgaSeedDate: sanitizeFolgaSeedDate(person.folgaSeedDate) } : {}),
+        ...(person.importedDutyDates?.length
+          ? { importedDutyDates: sanitizeImportedDutyDates(person.importedDutyDates) }
+          : {}),
         ...(assignedScheduleIds.length > 0 ? { assignedScheduleIds } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -855,6 +876,10 @@ export async function updatePersonnelScaleMode(
         active: person.active,
         scaleMode,
         ...(person.blockedPeriods?.length ? { blockedPeriods: sanitizeBlockedPeriods(person.blockedPeriods) } : {}),
+        ...(person.folgaSeedDate ? { folgaSeedDate: sanitizeFolgaSeedDate(person.folgaSeedDate) } : {}),
+        ...(person.importedDutyDates?.length
+          ? { importedDutyDates: sanitizeImportedDutyDates(person.importedDutyDates) }
+          : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -909,6 +934,10 @@ export async function updatePersonnelBlockedPeriods(
         active: person.active,
         scaleMode: person.scaleMode ?? 'both',
         blockedPeriods: clean,
+        ...(person.folgaSeedDate ? { folgaSeedDate: sanitizeFolgaSeedDate(person.folgaSeedDate) } : {}),
+        ...(person.importedDutyDates?.length
+          ? { importedDutyDates: sanitizeImportedDutyDates(person.importedDutyDates) }
+          : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -936,7 +965,7 @@ export async function updatePersonnelBlockedPeriods(
 }
 
 /**
- * Batch-applies imported vacation periods (black cells) and folga baseline seed dates from
+ * Batch-applies imported generic SV dates, vacation periods (black cells), and folga baseline seed dates from
  * the linked Google Drive/Sheets workbook into Firestore `personnel` documents in safe 350-op chunks.
  */
 export async function batchApplySpreadsheetPersonnelData(
@@ -945,6 +974,7 @@ export async function batchApplySpreadsheetPersonnelData(
     person: PersonnelProfile;
     blockedPeriods?: BlockedPeriod[];
     folgaSeedDate?: string;
+    importedDutyDates?: string[];
   }[]
 ): Promise<number> {
   await verifyServerAdminToken(adminToken);
@@ -969,11 +999,18 @@ export async function batchApplySpreadsheetPersonnelData(
           item.folgaSeedDate !== undefined
             ? sanitizeFolgaSeedDate(item.folgaSeedDate)
             : sanitizeFolgaSeedDate(item.person.folgaSeedDate);
+        const cleanImportedDuties =
+          item.importedDutyDates !== undefined
+            ? sanitizeImportedDutyDates(item.importedDutyDates)
+            : sanitizeImportedDutyDates(item.person.importedDutyDates);
 
         if (snap.exists()) {
           batch.update(ref, {
             ...(item.blockedPeriods !== undefined ? { blockedPeriods: cleanBlocked } : {}),
             ...(cleanSeed ? { folgaSeedDate: cleanSeed } : {}),
+            ...(item.importedDutyDates !== undefined
+              ? { importedDutyDates: cleanImportedDuties }
+              : {}),
             updatedAt: serverTimestamp(),
           });
         } else {
@@ -988,6 +1025,7 @@ export async function batchApplySpreadsheetPersonnelData(
             scaleMode: item.person.scaleMode ?? 'both',
             ...(cleanBlocked.length > 0 ? { blockedPeriods: cleanBlocked } : {}),
             ...(cleanSeed ? { folgaSeedDate: cleanSeed } : {}),
+            ...(cleanImportedDuties.length > 0 ? { importedDutyDates: cleanImportedDuties } : {}),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -999,12 +1037,13 @@ export async function batchApplySpreadsheetPersonnelData(
         batch.set(doc(db, 'audit_logs', createDocId('log')), {
           action: 'import_personnel',
           scheduleId: 'planilha-vinculada',
-          scheduleName: 'Planilha Vinculada',
-          summary: `Férias e folgas de Nov/Dez 2026 importadas para ${updatedCount} militar(es)`.slice(
+          scheduleName: 'Planilha de Folga',
+          summary: `Planilha de folga (Nov/Dez 2026) atualizada para ${updatedCount} militar(es)`.slice(
             0,
             BLUEPRINT_LIMITS.MAX_SUMMARY_LEN
           ),
-          details: 'Períodos em preto (Férias) e contagens iniciais de folga sincronizados da planilha.',
+          details:
+            'Dias de serviço (SV genérico), contagem inicial de folga e períodos de férias em preto sincronizados sem alterar tabelas específicas de serviço.',
           actorLabel: 'Administrador',
           createdAt: serverTimestamp(),
         });

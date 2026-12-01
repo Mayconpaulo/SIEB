@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
@@ -7,15 +7,17 @@ import {
   CloudDownload,
   ExternalLink,
   FileSpreadsheet,
+  Info,
   RefreshCw,
   Umbrella,
   Upload,
   X,
 } from 'lucide-react';
-import { generateCalendarMonthEntries } from '../data/initialSchedules';
 import {
   BACKUP_SPREADSHEET_URL,
   GoogleSheetsAuthError,
+  IMPORT_WINDOW_END,
+  IMPORT_WINDOW_START,
   importNovDec2026FromLinkedSpreadsheet,
   parseNovDec2026FromExcelBuffer,
   type SpreadsheetNovDecImportPreview,
@@ -24,18 +26,10 @@ import {
   formatIsoDateBrShort,
   formatPersonnelDisplay,
   getPersonVacationPeriods,
-  isNoServiceMarker,
 } from '../lib/matrixEngine';
 import { SPRING_MODAL, TRANSITION_MICRO } from '../lib/motion';
 import { batchApplySpreadsheetPersonnelData } from '../lib/personnelService';
-import { saveEntriesBatch } from '../lib/scheduleService';
-import type {
-  BlockedPeriod,
-  CalendarDayOverride,
-  PersonnelProfile,
-  ScheduleEntry,
-  ScheduleModel,
-} from '../types/schedule';
+import type { BlockedPeriod, PersonnelProfile } from '../types/schedule';
 
 interface SpreadsheetNovDecImportModalProps {
   isOpen: boolean;
@@ -45,10 +39,7 @@ interface SpreadsheetNovDecImportModalProps {
   googleAccessToken: string | null;
   onConnectGoogle: () => Promise<string | null>;
   onGoogleTokenExpired: () => void;
-  schedules: ScheduleModel[];
-  entriesBySchedule: Record<string, ScheduleEntry[]>;
   personnel: PersonnelProfile[];
-  calendarDays: Record<string, CalendarDayOverride>;
   onImported: (summary: {
     dutiesApplied: number;
     vacationsApplied: number;
@@ -65,10 +56,7 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
   googleAccessToken,
   onConnectGoogle,
   onGoogleTokenExpired,
-  schedules,
-  entriesBySchedule,
   personnel,
-  calendarDays,
   onImported,
   onActionError,
 }) => {
@@ -78,12 +66,9 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
   const [errorMsg, setErrorMsg] = useState('');
   const [preview, setPreview] = useState<SpreadsheetNovDecImportPreview | null>(null);
 
-  // Per-tab target override: tabTitle -> `${scheduleId}::${columnId}`
-  const [tabTargetMap, setTabTargetMap] = useState<Record<string, string>>({});
   const [importDuties, setImportDuties] = useState(true);
   const [importFolgas, setImportFolgas] = useState(true);
   const [importVacations, setImportVacations] = useState(true);
-  const [preserveExistingDuties, setPreserveExistingDuties] = useState(true);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -93,28 +78,6 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
       setProgressMsg('');
     }
   }, [isOpen]);
-
-  const scheduleColOptions = useMemo(() => {
-    const opts: { key: string; label: string }[] = [];
-    for (const s of schedules) {
-      for (const c of s.columns) {
-        opts.push({
-          key: `${s.id}::${c.id}`,
-          label: `${s.name} · ${c.label}`,
-        });
-      }
-    }
-    return opts;
-  }, [schedules]);
-
-  const hydratePreview = (result: SpreadsheetNovDecImportPreview) => {
-    setPreview(result);
-    const map: Record<string, string> = {};
-    for (const tab of result.tabs) {
-      map[tab.tabTitle] = `${tab.defaultScheduleId}::${tab.defaultColumnId}`;
-    }
-    setTabTargetMap(map);
-  };
 
   const handleLoadFromGoogle = async () => {
     setErrorMsg('');
@@ -129,8 +92,8 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
           return;
         }
       }
-      const res = await importNovDec2026FromLinkedSpreadsheet(token, personnel, schedules);
-      hydratePreview(res);
+      const res = await importNovDec2026FromLinkedSpreadsheet(token, personnel);
+      setPreview(res);
       if (res.tabs.length === 0) {
         setErrorMsg(
           'Nenhuma aba com datas de Novembro ou Dezembro de 2026 foi identificada na planilha vinculada.'
@@ -158,8 +121,8 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
     setProgressMsg(`Analisando "${file.name}" (Nov e Dez 2026)...`);
     try {
       const buf = await file.arrayBuffer();
-      const res = await parseNovDec2026FromExcelBuffer(buf, file.name, personnel, schedules);
-      hydratePreview(res);
+      const res = await parseNovDec2026FromExcelBuffer(buf, file.name, personnel);
+      setPreview(res);
       if (res.tabs.length === 0) {
         setErrorMsg(
           'Nenhuma aba com datas de Novembro ou Dezembro de 2026 foi encontrada neste arquivo.'
@@ -187,146 +150,79 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
     let folgasApplied = 0;
 
     try {
-      // 1. Apply SV (duties) strictly for Nov & Dec 2026
+      // Consolidate all Nov/Dec 2026 updates strictly on PersonnelProfile (Folga matrix only — service tables stay blank)
+      const personnelUpdatesMap = new Map<
+        string,
+        {
+          person: PersonnelProfile;
+          blockedPeriods?: BlockedPeriod[];
+          folgaSeedDate?: string;
+          importedDutyDates?: string[];
+        }
+      >();
+
+      const getOrCreateUpdate = (person: PersonnelProfile) => {
+        let entry = personnelUpdatesMap.get(person.id);
+        if (!entry) {
+          entry = { person };
+          personnelUpdatesMap.set(person.id, entry);
+        }
+        return entry;
+      };
+
+      // 1. Generic SV dates (marked only as "SV" on the folga matrix, without specifying which service)
       if (importDuties && preview.duties.length > 0) {
-        // Group duties by target scheduleId -> date -> columnId -> soldierLabel
-        const dutiesBySchedule = new Map<string, Map<string, Map<string, string>>>();
+        const datesByPersonId = new Map<string, { person: PersonnelProfile; dates: Set<string> }>();
         for (const d of preview.duties) {
-          const overrideKey = tabTargetMap[d.tabTitle];
-          let targetScheduleId = d.suggestedScheduleId;
-          let targetColumnId = d.suggestedColumnId;
-
-          // If the cell didn't have a specific note overriding the tab default, respect admin's tab mapping selector
-          if (overrideKey && !d.note) {
-            const [sid, cid] = overrideKey.split('::');
-            if (sid && cid) {
-              targetScheduleId = sid;
-              targetColumnId = cid;
-            }
+          let item = datesByPersonId.get(d.person.id);
+          if (!item) {
+            item = { person: d.person, dates: new Set() };
+            datesByPersonId.set(d.person.id, item);
           }
-          if (!targetScheduleId || !targetColumnId) continue;
-
-          let byDate = dutiesBySchedule.get(targetScheduleId);
-          if (!byDate) {
-            byDate = new Map();
-            dutiesBySchedule.set(targetScheduleId, byDate);
-          }
-          let byCol = byDate.get(d.date);
-          if (!byCol) {
-            byCol = new Map();
-            byDate.set(d.date, byCol);
-          }
-          const displayLabel = formatPersonnelDisplay(d.person);
-          if (!byCol.has(targetColumnId)) {
-            byCol.set(targetColumnId, displayLabel);
-          }
+          item.dates.add(d.date);
         }
 
-        const customHolidays: Record<string, string> = {};
-        for (const [iso, ov] of Object.entries(calendarDays)) {
-          if (ov.isRedScale) customHolidays[iso] = ov.holidayLabel || 'Feriado';
-        }
-
-        for (const [schedId, byDate] of dutiesBySchedule.entries()) {
-          const schedule = schedules.find((s) => s.id === schedId);
-          if (!schedule) continue;
-
-          setProgressMsg(`Gravando serviços de Nov/Dez 2026 em "${schedule.name}"...`);
-
-          const existingByDate = new Map(
-            (entriesBySchedule[schedule.id] ?? []).map((e) => [e.date, e])
+        for (const { person, dates } of datesByPersonId.values()) {
+          // Keep any previously imported dates outside Nov/Dec 2026 and merge with freshly read Nov/Dec 2026 dates
+          const outsideWindow = (person.importedDutyDates ?? []).filter(
+            (dt) => dt < IMPORT_WINDOW_START || dt > IMPORT_WINDOW_END
           );
-          const colIds = schedule.columns.map((c) => c.id);
-          const templateNovDec = [
-            ...generateCalendarMonthEntries(schedule.id, 2026, 10, colIds, customHolidays),
-            ...generateCalendarMonthEntries(schedule.id, 2026, 11, colIds, customHolidays),
-          ];
-          const templateByDate = new Map(templateNovDec.map((t) => [t.date, t]));
-
-          const toSave: ScheduleEntry[] = [];
-          for (const [date, colAssignments] of byDate.entries()) {
-            const base = existingByDate.get(date) ?? templateByDate.get(date);
-            if (!base) continue;
-
-            const nextAssignments = { ...base.assignments };
-            let changed = false;
-            for (const [colId, soldierLabel] of colAssignments.entries()) {
-              const current = (nextAssignments[colId] ?? '').trim();
-              if (preserveExistingDuties && current && !isNoServiceMarker(current)) {
-                continue;
-              }
-              if (current !== soldierLabel) {
-                nextAssignments[colId] = soldierLabel;
-                changed = true;
-                dutiesApplied += 1;
-              }
-            }
-            if (changed) {
-              toSave.push({
-                ...base,
-                assignments: nextAssignments,
-              });
-            }
-          }
-
-          if (toSave.length > 0) {
-            await saveEntriesBatch(
-              adminToken,
-              schedule,
-              toSave,
-              [],
-              'update_entries',
-              `Importação da planilha (Nov/Dez 2026): ${toSave.length} data(s)`,
-              `Serviços importados da planilha "${preview.fileName}" para Nov e Dez 2026.`
-            );
-          }
+          const merged = Array.from(new Set([...outsideWindow, ...dates])).sort();
+          const upd = getOrCreateUpdate(person);
+          upd.importedDutyDates = merged;
+          dutiesApplied += dates.size;
         }
       }
 
-      // 2. Apply Vacations (black cells) and Baseline Folgas (folgaSeedDate) to personnel
-      const personnelUpdatesMap = new Map<
-        string,
-        { person: PersonnelProfile; blockedPeriods?: BlockedPeriod[]; folgaSeedDate?: string }
-      >();
-
+      // 2. Vacations (black cells in Nov/Dec 2026)
       if (importVacations && preview.vacations.length > 0) {
         for (const vac of preview.vacations) {
-          // Merge imported Nov/Dec 2026 vacation intervals with any non-overlapping existing blocks
           const existingBlocks = (vac.person.blockedPeriods ?? []).filter(
             (bp) =>
               !(
-                bp.startDate >= '2026-11-01' &&
-                bp.endDate <= '2026-12-31' &&
+                bp.startDate >= IMPORT_WINDOW_START &&
+                bp.endDate <= IMPORT_WINDOW_END &&
                 (bp.type === 'vacation' || /ferias/i.test(bp.reason))
               )
           );
-          const merged = [...existingBlocks, ...vac.periods];
-          personnelUpdatesMap.set(vac.person.id, {
-            person: vac.person,
-            blockedPeriods: merged,
-          });
+          const upd = getOrCreateUpdate(vac.person);
+          upd.blockedPeriods = [...existingBlocks, ...vac.periods];
           vacationsApplied += vac.periods.length;
         }
       }
 
+      // 3. Initial folga counts (folgaSeedDate before first Nov/Dec duty)
       if (importFolgas && preview.folgaBaselines.length > 0) {
         for (const fb of preview.folgaBaselines) {
-          const existing = personnelUpdatesMap.get(fb.person.id);
-          if (existing) {
-            existing.folgaSeedDate = fb.computedFolgaSeedDate;
-          } else {
-            personnelUpdatesMap.set(fb.person.id, {
-              person: fb.person,
-              folgaSeedDate: fb.computedFolgaSeedDate,
-            });
-          }
+          const upd = getOrCreateUpdate(fb.person);
+          upd.folgaSeedDate = fb.computedFolgaSeedDate;
           folgasApplied += 1;
         }
       }
 
       if (personnelUpdatesMap.size > 0) {
         setProgressMsg(
-          `Salvando férias e folgas iniciais para ${personnelUpdatesMap.size} militar(es)...`
+          `Atualizando planilha de folga para ${personnelUpdatesMap.size} militar(es)...`
         );
         await batchApplySpreadsheetPersonnelData(
           adminToken,
@@ -376,10 +272,10 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
                 </div>
                 <div className="min-w-0">
                   <h3 className="font-display text-base font-semibold text-[#F1F5F3] truncate">
-                    Importar SV, Folgas e Férias (Nov e Dez 2026)
+                    Importar Planilha de Folga (Nov e Dez 2026)
                   </h3>
                   <p className="text-[11px] text-[#A4B3AB] truncate">
-                    Lê somente Novembro e Dezembro de 2026 da planilha vinculada · Células em preto = Férias
+                    Atualiza somente folga, dias de SV (genérico) e férias em preto · Sem alterar tabelas de serviço
                   </p>
                 </div>
               </div>
@@ -394,6 +290,17 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
 
             {/* Body */}
             <div className="p-6 overflow-y-auto schedule-scroll flex-1 space-y-5">
+              {/* Info banner */}
+              <div className="rounded-xl border border-[#275776] bg-[#102431] px-4 py-3 flex items-start gap-2.5 text-xs text-[#C8D4CD]">
+                <Info className="w-4 h-4 text-[#7DD3FC] shrink-0 mt-0.5" />
+                <p className="leading-relaxed">
+                  Como a planilha externa marca apenas quem esteve de serviço sem indicar a função específica, esta importação atualiza{' '}
+                  <strong className="text-[#F1F5F3]">somente a Planilha de Folga</strong> (sinalizando{' '}
+                  <span className="font-mono font-bold text-[#8CC4A7]">SV</span> nos dias trabalhados, a contagem de folga e as{' '}
+                  <strong className="text-[#F1F5F3]">Férias em preto</strong>). As tabelas de escala específicas permanecem livres para os novos lançamentos.
+                </p>
+              </div>
+
               {/* Source Actions */}
               <div className="rounded-xl border border-[#24322B] bg-[#0D1210] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="space-y-1 min-w-0">
@@ -473,7 +380,7 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
                       </div>
                     </div>
                     <div className="rounded-xl border border-[#2D6248] bg-[#13281E] p-3">
-                      <div className="text-[11px] text-[#8CC4A7]">SV (Nov/Dez 2026)</div>
+                      <div className="text-[11px] text-[#8CC4A7]">Dias de SV (Folga)</div>
                       <div className="font-mono text-lg font-bold text-[#F1F5F3] tabular-nums">
                         {preview.duties.length}
                       </div>
@@ -494,7 +401,9 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
 
                   {/* What to import toggles */}
                   <div className="rounded-xl border border-[#1F2924] bg-[#0D1210] p-4 space-y-2.5 text-xs">
-                    <div className="font-semibold text-[#C8D4CD]">Itens para importar (somente Nov e Dez 2026):</div>
+                    <div className="font-semibold text-[#C8D4CD]">
+                      Dados para gravar na Planilha de Folga (somente Nov e Dez 2026):
+                    </div>
                     <label className="flex items-center gap-2.5 text-[#F1F5F3] cursor-pointer">
                       <input
                         type="checkbox"
@@ -502,19 +411,10 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
                         onChange={(e) => setImportDuties(e.target.checked)}
                         className="accent-[#8CC4A7]"
                       />
-                      <span>Importar serviços (SV) cadastrados ({preview.duties.length})</span>
+                      <span>
+                        Sinalizar dias de serviço (<strong>SV</strong> sem nome de função) na planilha de folga ({preview.duties.length})
+                      </span>
                     </label>
-                    {importDuties && (
-                      <label className="flex items-center gap-2.5 pl-6 text-[#A4B3AB] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={preserveExistingDuties}
-                          onChange={(e) => setPreserveExistingDuties(e.target.checked)}
-                          className="accent-[#DFBE78]"
-                        />
-                        <span>Preservar células já preenchidas no site (importar apenas datas vazias)</span>
-                      </label>
-                    )}
                     <label className="flex items-center gap-2.5 text-[#F1F5F3] cursor-pointer">
                       <input
                         type="checkbox"
@@ -535,45 +435,25 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
                     </label>
                   </div>
 
-                  {/* Per-tab schedule mapping */}
+                  {/* Detected tabs summary */}
                   {preview.tabs.length > 0 && (
                     <div className="space-y-2">
                       <h4 className="text-xs font-semibold text-[#C8D4CD] flex items-center gap-1.5">
                         <CalendarDays className="w-3.5 h-3.5 text-[#DFBE78]" />
-                        <span>Abas detectadas (Nov/Dez 2026) e destino dos serviços</span>
+                        <span>Abas lidas (Nov/Dez 2026)</span>
                       </h4>
                       <div className="rounded-xl border border-[#1F2924] bg-[#111614] divide-y divide-[#1C2521]">
                         {preview.tabs.map((tab) => (
                           <div
                             key={tab.tabTitle}
-                            className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                            className="p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
                           >
-                            <div className="min-w-0">
-                              <div className="font-semibold text-[#F1F5F3]">{tab.tabTitle}</div>
-                              <div className="text-[11px] text-[#A4B3AB] font-mono tabular-nums">
-                                {tab.datesFoundCount} dias · {tab.matchedSoldiersCount} mil. ·{' '}
-                                {tab.dutiesCount} SV · {tab.folgasCount} folgas ·{' '}
-                                {tab.vacationSoldiersCount} férias
-                              </div>
+                            <div className="font-semibold text-[#F1F5F3]">{tab.tabTitle}</div>
+                            <div className="text-[11px] text-[#A4B3AB] font-mono tabular-nums">
+                              {tab.datesFoundCount} dias · {tab.matchedSoldiersCount} mil. ·{' '}
+                              {tab.dutiesCount} SV · {tab.folgasCount} folgas ·{' '}
+                              {tab.vacationSoldiersCount} férias
                             </div>
-                            {tab.dutiesCount > 0 && scheduleColOptions.length > 0 && (
-                              <select
-                                value={tabTargetMap[tab.tabTitle] ?? ''}
-                                onChange={(e) =>
-                                  setTabTargetMap((prev) => ({
-                                    ...prev,
-                                    [tab.tabTitle]: e.target.value,
-                                  }))
-                                }
-                                className="btl-select px-2.5 py-1.5 text-xs max-w-xs"
-                              >
-                                {scheduleColOptions.map((opt) => (
-                                  <option key={opt.key} value={opt.key}>
-                                    {opt.label}
-                                  </option>
-                                ))}
-                              </select>
-                            )}
                           </div>
                         ))}
                       </div>
@@ -665,7 +545,7 @@ export const SpreadsheetNovDecImportModal: React.FC<SpreadsheetNovDecImportModal
               >
                 <CheckCircle2 className="w-4 h-4" />
                 <span>
-                  {applying ? 'Importando...' : 'Confirmar importação (Nov/Dez 2026)'}
+                  {applying ? 'Importando...' : 'Atualizar Planilha de Folga (Nov/Dez 2026)'}
                 </span>
               </button>
             </div>

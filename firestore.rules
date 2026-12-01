@@ -97,7 +97,7 @@ service cloud.firestore {
         'id', 'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'id', 'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'seniorityOrder', 'scaleMode', 'blockedPeriods', 'folgaSeedDate', 'assignedScheduleIds', 'createdAt', 'updatedAt'
+        'id', 'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'seniorityOrder', 'scaleMode', 'blockedPeriods', 'folgaSeedDate', 'importedDutyDates', 'assignedScheduleIds', 'createdAt', 'updatedAt'
       ]) &&
       data.id == personId &&
       isValidId(data.id) &&
@@ -115,6 +115,11 @@ service cloud.firestore {
         (data.blockedPeriods.size() == 0 || data.blockedPeriods[0] is map)
       )) &&
       (!('folgaSeedDate' in data) || data.folgaSeedDate == '' || isValidDateId(data.folgaSeedDate)) &&
+      (!('importedDutyDates' in data) || (
+        data.importedDutyDates is list &&
+        data.importedDutyDates.size() <= 120 &&
+        (data.importedDutyDates.size() == 0 || isValidDateId(data.importedDutyDates[0]))
+      )) &&
       (!('assignedScheduleIds' in data) || (
         data.assignedScheduleIds is list &&
         data.assignedScheduleIds.size() <= 20 &&
@@ -298,7 +303,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'seniorityOrder', 'scaleMode', 'blockedPeriods', 'folgaSeedDate', 'assignedScheduleIds', 'updatedAt'
+          'fullName', 'warName', 'rank', 'company', 'normalizedKey', 'active', 'seniorityOrder', 'scaleMode', 'blockedPeriods', 'folgaSeedDate', 'importedDutyDates', 'assignedScheduleIds', 'updatedAt'
         ]);
 
       // Soft-deactivation only so historical duties and missions are never orphaned

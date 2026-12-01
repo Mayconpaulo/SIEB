@@ -1277,6 +1277,9 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
                                       ev.restBeforeDuty !== null && ev.restBeforeDuty !== undefined
                                         ? ` · Folga ${ev.restBeforeDuty}×1`
                                         : '';
+                                    if (ev.isGenericImported) {
+                                      return `Em serviço (${getEventDotLabel(ev.code)}${folgaNote})`;
+                                    }
                                     const swapNote =
                                       ev.isSwap && ev.substituteLabel
                                         ? ` · Troca: ficou ${ev.substituteLabel}`
@@ -1624,13 +1627,27 @@ export const DynamicMatrixView: React.FC<DynamicMatrixViewProps> = ({
                                   {ev.shortLabel}
                                 </span>
                                 <div className="min-w-0 flex-1">
-                                  <span className="font-semibold text-[#F1F5F3]">
-                                    {ev.detail}
-                                  </span>
-                                  <span className="text-[#4B5A53] mx-1.5">·</span>
-                                  <span className="text-[#A4B3AB]">
-                                    {ev.label} ({getEventDotLabel(ev.code)})
-                                  </span>
+                                  {ev.isGenericImported ? (
+                                    <>
+                                      <span className="font-semibold text-[#F1F5F3]">
+                                        Em serviço
+                                      </span>
+                                      <span className="text-[#4B5A53] mx-1.5">·</span>
+                                      <span className="text-[#A4B3AB]">
+                                        {getEventDotLabel(ev.code)}
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <span className="font-semibold text-[#F1F5F3]">
+                                        {ev.detail}
+                                      </span>
+                                      <span className="text-[#4B5A53] mx-1.5">·</span>
+                                      <span className="text-[#A4B3AB]">
+                                        {ev.label} ({getEventDotLabel(ev.code)})
+                                      </span>
+                                    </>
+                                  )}
                                   {ev.restBeforeDuty !== null && ev.restBeforeDuty !== undefined && (
                                     <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-[#102431] border border-[#275776] font-mono text-[10px] font-semibold text-[#7DD3FC]">
                                       Folga {ev.restBeforeDuty}×1
