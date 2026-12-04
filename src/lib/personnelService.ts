@@ -380,13 +380,27 @@ export function subscribeToPersonnel(
     (snapshot) => {
       const list: PersonnelProfile[] = snapshot.docs.map((snap) => {
         const d = snap.data();
+        const seniorityOrder = sanitizeSeniorityOrder(d.seniorityOrder);
+        if (!isAdminMode) {
+          return {
+            id: snap.id,
+            fullName: String(d.fullName ?? ''),
+            warName: String(d.warName ?? ''),
+            rank: String(d.rank ?? ''),
+            company: String(d.company ?? ''),
+            normalizedKey: String(d.normalizedKey ?? ''),
+            active: Boolean(d.active),
+            ...(seniorityOrder !== undefined ? { seniorityOrder } : {}),
+            createdAt: formatTimestamp(d.createdAt),
+            updatedAt: formatTimestamp(d.updatedAt),
+          };
+        }
         const rawMode = d.scaleMode;
         const scaleMode: PersonnelScaleMode =
           rawMode === 'black_only' || rawMode === 'red_only' || rawMode === 'none'
             ? rawMode
             : 'both';
         const assignedScheduleIds = sanitizeAssignedScheduleIds(d.assignedScheduleIds);
-        const seniorityOrder = sanitizeSeniorityOrder(d.seniorityOrder);
         const blockedPeriods = sanitizeBlockedPeriods(d.blockedPeriods);
         const folgaSeedDate = sanitizeFolgaSeedDate(d.folgaSeedDate);
         const importedDutyDates = sanitizeImportedDutyDates(d.importedDutyDates);

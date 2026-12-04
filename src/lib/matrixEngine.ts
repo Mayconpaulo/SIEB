@@ -433,11 +433,108 @@ export function matchesMatrixSheet(rank: string, sheet: MatrixRankSheetDef): boo
   return sheet.ranks.includes(rank) || (Boolean(normalized) && sheet.ranks.includes(normalized));
 }
 
+export interface ColumnRankPreset {
+  value: string;
+  label: string;
+  shortLabel: string;
+  ranks: readonly string[];
+}
+
+export const COLUMN_RANK_PRESETS: readonly ColumnRankPreset[] = [
+  {
+    value: 'group:oficiais',
+    label: 'Oficiais (Maj / Cap / 1º Ten)',
+    shortLabel: 'Maj/Cap/1º Ten',
+    ranks: ['Maj', 'Cap', '1º Ten'],
+  },
+  {
+    value: 'group:tenentes',
+    label: 'Tenentes (1º Ten / 2º Ten / Asp Of)',
+    shortLabel: 'Tenentes',
+    ranks: ['1º Ten', '2º Ten', 'Asp Of'],
+  },
+  {
+    value: 'group:adjuntos',
+    label: 'Adjuntos (Subten / 1º / 2º Sgt)',
+    shortLabel: 'Subten/1º/2º Sgt',
+    ranks: ['Subten', '1º Sgt', '2º Sgt'],
+  },
+  {
+    value: 'group:sargentos',
+    label: 'Sargentos (1º / 2º / 3º Sgt)',
+    shortLabel: 'Sargentos',
+    ranks: ['1º Sgt', '2º Sgt', '3º Sgt'],
+  },
+];
+
+export function encodeColumnRanksToSelectValue(allowedRanks?: readonly string[] | null): string {
+  if (!allowedRanks || allowedRanks.length === 0) return '';
+  if (allowedRanks.length === 1) return allowedRanks[0];
+  const sorted = sortMilitaryRanks(Array.from(new Set(allowedRanks)));
+  const matchedPreset = COLUMN_RANK_PRESETS.find((preset) => {
+    const presetSorted = sortMilitaryRanks([...preset.ranks]);
+    return (
+      presetSorted.length === sorted.length &&
+      presetSorted.every((r, idx) => r === sorted[idx])
+    );
+  });
+  return matchedPreset ? matchedPreset.value : sorted[0] ?? '';
+}
+
+export function decodeSelectValueToColumnRanks(value: string): string[] | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const preset = COLUMN_RANK_PRESETS.find((p) => p.value === trimmed);
+  if (preset) return [...preset.ranks];
+  return [trimmed];
+}
+
+export function formatColumnRanksLabel(allowedRanks?: readonly string[] | null): string {
+  if (!allowedRanks || allowedRanks.length === 0) return '';
+  if (allowedRanks.length === 1) return allowedRanks[0];
+  const sorted = sortMilitaryRanks(Array.from(new Set(allowedRanks)));
+  const matchedPreset = COLUMN_RANK_PRESETS.find((preset) => {
+    const presetSorted = sortMilitaryRanks([...preset.ranks]);
+    return (
+      presetSorted.length === sorted.length &&
+      presetSorted.every((r, idx) => r === sorted[idx])
+    );
+  });
+  if (matchedPreset) return matchedPreset.shortLabel;
+  return sorted.join(' / ');
+}
+
+export function doesPersonMatchColumnRanks(
+  rank: string,
+  allowedRanks?: readonly string[] | null
+): boolean {
+  if (!allowedRanks || allowedRanks.length === 0) return true;
+  const normRank = normalizeRankLabel(rank);
+  return (
+    allowedRanks.includes(rank) ||
+    (Boolean(normRank) && allowedRanks.includes(normRank))
+  );
+}
+
 /**
  * Infers the typical ranks competing for a given schedule model.
- * Used for Admin's "Planilha de Folga por Serviço/Escala" and multi-assign filters.
+ * Honors explicit per-column `allowedRanks` when configured on any column;
+ * otherwise falls back to schedule name/id inference.
  */
 export function getEligibleRanksForSchedule(schedule: ScheduleModel): readonly string[] | null {
+  const explicitRanks = new Set<string>();
+  for (const col of schedule.columns) {
+    if (col.allowedRanks && col.allowedRanks.length > 0) {
+      for (const r of col.allowedRanks) {
+        const clean = r.trim();
+        if (clean) explicitRanks.add(clean);
+      }
+    }
+  }
+  if (explicitRanks.size > 0) {
+    return sortMilitaryRanks(Array.from(explicitRanks));
+  }
+
   const id = schedule.id.toLowerCase();
   const normName = normalizeMilitaryText(`${schedule.name} ${schedule.shortCode}`);
   if (id === 'auxiliares-supervisores' || normName.includes('SUPERVISOR')) {
@@ -1534,6 +1631,7 @@ export function computeRestOrderCandidates(params: {
   calendarDays?: Record<string, CalendarDayOverride>;
   schedules?: ScheduleModel[];
   schedule?: ScheduleModel | null;
+  columnAllowedRanks?: readonly string[] | null;
   targetDate: string;
   isRedScale: boolean;
   query?: string;
@@ -1547,6 +1645,7 @@ export function computeRestOrderCandidates(params: {
     calendarDays,
     schedules = [],
     schedule = null,
+    columnAllowedRanks = null,
     targetDate,
     isRedScale,
     query = '',
@@ -1682,13 +1781,22 @@ export function computeRestOrderCandidates(params: {
     const list: { candidate: RestOrderCandidate; matchScore: number }[] = [];
 
     for (const person of activePool) {
-      // Honor schedule or chip rankFilter unless the user explicitly typed a rank in the text box (e.g. "Cb P")
+      // Honor column, schedule, or chip rankFilter unless the user explicitly typed a rank in the text box (e.g. "Cb P")
       if (!hasExplicitTypedRank) {
-        if (rankFilter === 'schedule' && schedule) {
+        if (rankFilter === 'column' && columnAllowedRanks && columnAllowedRanks.length > 0) {
+          if (!doesPersonMatchColumnRanks(person.rank, columnAllowedRanks)) {
+            continue;
+          }
+        } else if (rankFilter === 'schedule' && schedule) {
           if (!doesPersonBelongToSchedule(person, schedule)) {
             continue;
           }
-        } else if (rankFilter !== 'all' && rankFilter !== 'schedule' && person.rank !== rankFilter) {
+        } else if (
+          rankFilter !== 'all' &&
+          rankFilter !== 'schedule' &&
+          rankFilter !== 'column' &&
+          person.rank !== rankFilter
+        ) {
           continue;
         }
       }

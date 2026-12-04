@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import { ArrowUpRight, Search, Umbrella, X } from 'lucide-react';
 import { formatFullDatePt, getDayOfWeekPt } from '../data/initialSchedules';
@@ -57,6 +57,12 @@ export const SoldierSearchView: React.FC<SoldierSearchViewProps> = ({
   const [scheduleFilter, setScheduleFilter] = useState<string>('all');
   const [onlyUpcoming, setOnlyUpcoming] = useState(false);
   const [swapDetail, setSwapDetail] = useState<SwapDetailTarget | null>(null);
+
+  useEffect(() => {
+    if (initialQuery) {
+      setQueryText(initialQuery);
+    }
+  }, [initialQuery]);
 
   const normalized = normalizeText(queryText.trim());
 
@@ -180,11 +186,11 @@ export const SoldierSearchView: React.FC<SoldierSearchViewProps> = ({
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="font-display text-2xl sm:text-[26px] font-bold tracking-tight text-[#F1F5F3]">
+        <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-[#F1F5F3]">
           Pesquisa por Militar
-        </h1>
+        </h2>
         <p className="text-xs text-[#A4B3AB] mt-1">
-          Localize todos os serviços e trocas de um militar em todas as escalas cadastradas.
+          Consulta exclusiva da administração · Localize todos os serviços, trocas e férias de um militar em todas as escalas.
         </p>
       </div>
 

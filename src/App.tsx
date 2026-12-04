@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { signOut } from 'firebase/auth';
-import { FileUp } from 'lucide-react';
+import { FileUp, Lock, ShieldCheck } from 'lucide-react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import { AdminAuthModal } from './components/AdminAuthModal';
-import { AdminDashboard } from './components/AdminDashboard';
+import { AdminDashboard, type AdminTab } from './components/AdminDashboard';
 import { AutoUpdateBanner } from './components/AutoUpdateBanner';
 import { DynamicMatrixView } from './components/DynamicMatrixView';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -13,10 +13,9 @@ import { HomeOverview } from './components/HomeOverview';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { PublicMissionsView } from './components/PublicMissionsView';
 import { ScheduleViewer } from './components/ScheduleViewer';
-import { SoldierSearchView } from './components/SoldierSearchView';
 import { BATTALION_PERSONNEL } from './data/battalionPersonnel';
 import { getTodayIsoLocal, INITIAL_SCHEDULES } from './data/initialSchedules';
-import { logoutAdminToken } from './lib/adminApi';
+import { logoutAdminToken, restoreVerifiedAdminSession } from './lib/adminApi';
 import {
   consumeAutoUpdateSnapshot,
   getRestoredSlice,
@@ -81,28 +80,23 @@ export default function App() {
   const [syncedScheduleId, setSyncedScheduleId] = useState<string | undefined>(
     standaloneFolgaParams?.scheduleId
   );
+  const [checkingStandaloneAdmin, setCheckingStandaloneAdmin] = useState<boolean>(
+    Boolean(standaloneFolgaParams && !restoredApp?.adminToken)
+  );
 
-  useEffect(() => {
-    if (!standaloneFolgaParams || typeof BroadcastChannel === 'undefined') return;
-    document.title = 'SIEB · Planilha de Folga (2ª Tela)';
-    const channel = new BroadcastChannel('sieb-live-sync');
-    const handleMessage = (event: MessageEvent) => {
-      if (event.data?.type === 'LIVE_ENTRIES' && event.data.entriesBySchedule) {
-        setSyncedDraftEntries(event.data.entriesBySchedule);
-        if (event.data.activeScheduleId) {
-          setSyncedScheduleId(event.data.activeScheduleId);
-        }
-      }
-    };
-    channel.addEventListener('message', handleMessage);
-    channel.postMessage({ type: 'REQUEST_SYNC' });
-    return () => {
-      channel.removeEventListener('message', handleMessage);
-      channel.close();
-    };
-  }, [standaloneFolgaParams]);
+  const sanitizeInitialView = (raw?: string, hasAdmin?: boolean): AppView => {
+    if (raw === 'schedules' || raw === 'missions') return raw;
+    if (raw === 'admin' && hasAdmin) return 'admin';
+    return 'home';
+  };
 
-  const [activeView, setActiveView] = useState<AppView>(restoredApp?.activeView ?? 'home');
+  const [activeView, setActiveView] = useState<AppView>(() =>
+    sanitizeInitialView(restoredApp?.activeView, Boolean(restoredApp?.adminToken))
+  );
+  const [adminRequestedTab, setAdminRequestedTab] = useState<{
+    tab: AdminTab;
+    nonce: number;
+  } | null>(null);
   const [schedules, setSchedules] = useState<ScheduleModel[]>(INITIAL_SCHEDULES);
   const [isCloudSynced, setIsCloudSynced] = useState(false);
   const [loadingSchedules, setLoadingSchedules] = useState(true);
@@ -139,6 +133,55 @@ export default function App() {
   const globalDragDepthRef = useRef(0);
   const adminTokenRef = useRef<string | null>(null);
   adminTokenRef.current = adminToken;
+
+  // Verify admin credentials before unlocking standalone 2nd-monitor (?view=folga) tab
+  useEffect(() => {
+    if (!standaloneFolgaParams) return;
+    document.title = 'SIEB · Planilha de Folga (2ª Tela)';
+    if (adminToken) {
+      setCheckingStandaloneAdmin(false);
+      return;
+    }
+    let cancelled = false;
+    setCheckingStandaloneAdmin(true);
+    void restoreVerifiedAdminSession().then((res) => {
+      if (cancelled) return;
+      if (res) {
+        setAdminToken(res.token);
+        setCurrentAdmin(res.admin);
+      }
+      setCheckingStandaloneAdmin(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [standaloneFolgaParams, adminToken]);
+
+  // Listen to live schedule drafts & admin logout on BroadcastChannel strictly when authenticated in ?view=folga
+  useEffect(() => {
+    if (!standaloneFolgaParams || !adminToken || typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel('sieb-live-sync');
+    const handleMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'ADMIN_LOGOUT') {
+        setAdminToken(null);
+        setCurrentAdmin(null);
+        setSyncedDraftEntries(null);
+        return;
+      }
+      if (event.data?.type === 'LIVE_ENTRIES' && event.data.entriesBySchedule) {
+        setSyncedDraftEntries(event.data.entriesBySchedule);
+        if (event.data.activeScheduleId) {
+          setSyncedScheduleId(event.data.activeScheduleId);
+        }
+      }
+    };
+    channel.addEventListener('message', handleMessage);
+    channel.postMessage({ type: 'REQUEST_SYNC' });
+    return () => {
+      channel.removeEventListener('message', handleMessage);
+      channel.close();
+    };
+  }, [standaloneFolgaParams, adminToken]);
 
   const appStateRef = useRef<AppRestoredState>({
     activeView,
@@ -222,7 +265,12 @@ export default function App() {
       }
     );
     const unsubMissions = subscribeToMissions(isAdminSessionActive, setMissions);
-    const unsubCalendarDays = subscribeToCalendarDays(setCalendarDays);
+    let unsubCalendarDays: () => void = () => {};
+    if (isAdminSessionActive) {
+      unsubCalendarDays = subscribeToCalendarDays(setCalendarDays);
+    } else {
+      setCalendarDays({});
+    }
     return () => {
       unsubPersonnel();
       unsubMissions();
@@ -250,6 +298,11 @@ export default function App() {
     const tokenToRevoke = adminTokenRef.current;
     setAdminToken(null);
     setCurrentAdmin(null);
+    if (typeof BroadcastChannel !== 'undefined') {
+      const channel = new BroadcastChannel('sieb-live-sync');
+      channel.postMessage({ type: 'ADMIN_LOGOUT' });
+      channel.close();
+    }
     if (tokenToRevoke) {
       await logoutAdminToken(tokenToRevoke, true);
     }
@@ -384,11 +437,72 @@ export default function App() {
   };
 
   const handleOpenSearch = (initialQuery = '') => {
+    if (!adminToken) return;
     setSearchSeedQuery(initialQuery);
-    handleNavigate('search');
+    setAdminRequestedTab({ tab: 'search', nonce: Date.now() });
+    handleNavigate('admin');
   };
 
   if (standaloneFolgaParams) {
+    if (!isAdminSessionActive) {
+      return (
+        <MotionConfig reducedMotion="user">
+          <ErrorBoundary>
+            <div className="min-h-screen flex flex-col items-center justify-center bg-[#0A0D0C] text-[#E4EAE6] p-6">
+              <div className="w-full max-w-md btl-card p-6 sm:p-8 text-center space-y-5">
+                <div className="w-12 h-12 mx-auto rounded-xl bg-[#1C1810] border border-[#63512C] flex items-center justify-center">
+                  <Lock className="w-6 h-6 text-[#DFBE78]" />
+                </div>
+                <div className="space-y-1.5">
+                  <h1 className="font-display text-lg sm:text-xl font-bold text-[#F1F5F3]">
+                    Acesso Restrito ao Administrador
+                  </h1>
+                  <p className="text-xs sm:text-sm text-[#A4B3AB] leading-relaxed">
+                    {checkingStandaloneAdmin
+                      ? 'Verificando credenciais administrativas...'
+                      : 'A Planilha de Folga, os serviços tirados e os registros de férias são exclusivos da administração.'}
+                  </p>
+                </div>
+                {!checkingStandaloneAdmin && (
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminModal(true)}
+                      className="btl-btn btl-btn-gold min-h-[40px] px-4 py-2 text-xs sm:text-sm"
+                    >
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>Entrar como Administrador</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cleanUrl = new URL(window.location.href);
+                        cleanUrl.search = '';
+                        window.location.href = cleanUrl.toString();
+                      }}
+                      className="btl-btn btl-btn-secondary min-h-[40px] px-4 py-2 text-xs sm:text-sm"
+                    >
+                      Voltar ao SIEB
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <AdminAuthModal
+                isOpen={showAdminModal}
+                onClose={() => setShowAdminModal(false)}
+                onAuthenticated={(token, admin) => {
+                  setAdminToken(token);
+                  setCurrentAdmin(admin);
+                  setShowAdminModal(false);
+                }}
+              />
+            </div>
+          </ErrorBoundary>
+        </MotionConfig>
+      );
+    }
+
     const mergedEntries = syncedDraftEntries
       ? { ...entriesBySchedule, ...syncedDraftEntries }
       : entriesBySchedule;
@@ -399,7 +513,7 @@ export default function App() {
             <header className="sticky top-0 z-30 px-4 sm:px-6 py-3 bg-[#111614] border-b border-[#28352F] flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="font-display text-sm sm:text-base font-semibold text-[#F1F5F3] truncate">
-                  SIEB · Planilha de Folga (2ª Tela)
+                  SIEB · Planilha de Folga (2ª Tela · Admin)
                 </div>
                 <div className="text-[11px] text-[#8CC4A7] truncate">
                   {syncedDraftEntries
@@ -464,8 +578,9 @@ export default function App() {
                     entriesBySchedule={entriesBySchedule}
                     todayIso={todayIso}
                     loading={loadingSchedules}
+                    isAdmin={isAdminSessionActive}
                     onOpenSchedule={handleOpenSchedule}
-                    onOpenSearch={handleOpenSearch}
+                    onOpenSearch={isAdminSessionActive ? handleOpenSearch : undefined}
                   />
                 )}
 
@@ -489,34 +604,6 @@ export default function App() {
                   <PublicMissionsView missions={missions} personnel={personnel} />
                 )}
 
-                {activeView === 'matrix' && (
-                  <DynamicMatrixView
-                    personnel={personnel}
-                    schedules={schedules}
-                    entriesBySchedule={entriesBySchedule}
-                    missions={missions}
-                    calendarDays={calendarDays}
-                    todayIso={todayIso}
-                  />
-                )}
-
-                {activeView === 'search' && (
-                  <SoldierSearchView
-                    schedules={schedules}
-                    entriesBySchedule={entriesBySchedule}
-                    personnel={personnel}
-                    initialQuery={searchSeedQuery}
-                    todayIso={todayIso}
-                    onJumpToDuty={(scheduleId, dateIso) =>
-                      handleOpenSchedule(
-                        scheduleId,
-                        window.innerWidth < 640 ? 'daily' : 'table',
-                        dateIso
-                      )
-                    }
-                  />
-                )}
-
                 {activeView === 'admin' && adminToken && (
                   <AdminDashboard
                     adminToken={adminToken}
@@ -532,6 +619,15 @@ export default function App() {
                     todayIso={todayIso}
                     droppedGuesFile={droppedGuesFile}
                     onConsumeDroppedGuesFile={handleConsumeDroppedGuesFile}
+                    requestedTab={adminRequestedTab}
+                    initialSearchQuery={searchSeedQuery}
+                    onJumpToDuty={(scheduleId, dateIso) =>
+                      handleOpenSchedule(
+                        scheduleId,
+                        window.innerWidth < 640 ? 'daily' : 'table',
+                        dateIso
+                      )
+                    }
                     onSessionExpired={() => {
                       void terminateAdminSession();
                       setActiveView('home');

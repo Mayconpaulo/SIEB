@@ -24,6 +24,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Search,
   ShieldCheck,
   Table2,
   TableProperties,
@@ -66,8 +67,12 @@ import {
 } from '../lib/googleSheetsService';
 import { MONTH_NAMES_PT_FULL } from '../lib/guesDocumentParser';
 import {
+  COLUMN_RANK_PRESETS,
+  decodeSelectValueToColumnRanks,
+  encodeColumnRanksToSelectValue,
   extractMilitaryMentionsFromCell,
   findMatchingPersonnel,
+  formatColumnRanksLabel,
   formatDutyCell,
   formatPersonnelDisplay,
   inferRankFilterFromScheduleContext,
@@ -110,7 +115,6 @@ import {
   type AuditLogEntry,
   type BlockedPeriod,
   type CalendarDayOverride,
-  type ColumnKind,
   type MissionRecord,
   type PersonnelProfile,
   type PersonnelScaleMode,
@@ -132,7 +136,18 @@ import { FolgaTablePopupModal } from './FolgaTablePopupModal';
 import { GuesImportModal } from './GuesImportModal';
 import { MultiAssignSeniorityModal } from './MultiAssignSeniorityModal';
 import { PersonnelAutocompleteInput } from './PersonnelAutocompleteInput';
+import { SoldierSearchView } from './SoldierSearchView';
 import { SpreadsheetNovDecImportModal } from './SpreadsheetNovDecImportModal';
+
+export type AdminTab =
+  | 'entries'
+  | 'missions'
+  | 'personnel'
+  | 'matrix'
+  | 'search'
+  | 'models'
+  | 'users'
+  | 'history';
 
 interface AdminDashboardProps {
   adminToken: string;
@@ -148,11 +163,12 @@ interface AdminDashboardProps {
   todayIso: string;
   droppedGuesFile?: File | null;
   onConsumeDroppedGuesFile?: () => void;
+  requestedTab?: { tab: AdminTab; nonce: number } | null;
+  initialSearchQuery?: string;
+  onJumpToDuty?: (scheduleId: string, dateIso: string) => void;
   onSessionExpired: () => void;
   onExitAdmin: () => void;
 }
-
-type AdminTab = 'entries' | 'missions' | 'personnel' | 'matrix' | 'models' | 'users' | 'history';
 
 interface DiffItem {
   date: string;
@@ -166,6 +182,7 @@ const ADMIN_TABS: { id: AdminTab; label: string; icon: React.ComponentType<{ cla
   { id: 'missions', label: 'Missões', icon: Briefcase },
   { id: 'personnel', label: 'Efetivo', icon: Users },
   { id: 'matrix', label: 'Planilha', icon: TableProperties },
+  { id: 'search', label: 'Buscar Militar', icon: Search },
   { id: 'models', label: 'Modelos', icon: Layers },
   { id: 'users', label: 'Acessos', icon: ShieldCheck },
   { id: 'history', label: 'Histórico', icon: History },
@@ -216,6 +233,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   todayIso,
   droppedGuesFile = null,
   onConsumeDroppedGuesFile,
+  requestedTab = null,
+  initialSearchQuery = '',
+  onJumpToDuty,
   onSessionExpired,
   onExitAdmin,
 }) => {
@@ -245,7 +265,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     []
   );
 
-  const [activeTab, setActiveTab] = useState<AdminTab>(restoredAdmin?.activeTab ?? 'entries');
+  const [activeTab, setActiveTab] = useState<AdminTab>(
+    requestedTab?.tab ?? restoredAdmin?.activeTab ?? 'entries'
+  );
+
+  useEffect(() => {
+    if (requestedTab?.tab) {
+      setActiveTab(requestedTab.tab);
+    }
+  }, [requestedTab]);
   const [selectedScheduleId, setSelectedScheduleId] = useState<string>(
     restoredAdmin?.selectedScheduleId ?? schedules[0]?.id ?? ''
   );
@@ -1401,7 +1429,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       order: schedules.length + 1,
       columns: [
         { id: 'funcao_1', label: '', kind: 'primary' },
-        { id: 'funcao_2', label: '', kind: 'secondary' },
       ],
       initialStart: '2026-11-01',
       initialEnd: '2026-11-30',
@@ -1416,7 +1443,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       shortCode: model.shortCode,
       description: model.description,
       order: model.order,
-      columns: model.columns.map((c) => ({ ...c })),
+      columns: model.columns.map((c) => ({
+        ...c,
+        ...(c.allowedRanks ? { allowedRanks: [...c.allowedRanks] } : {}),
+      })),
       initialStart: '',
       initialEnd: '',
     });
@@ -1447,7 +1477,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             ? c.id
             : `${slugifyId(c.label, 'col').replace(/-/g, '_')}_${idx + 1}`,
         label: c.label.trim(),
-        kind: c.kind,
+        kind: c.kind || (idx === 0 ? 'primary' : 'secondary'),
+        ...(c.allowedRanks && c.allowedRanks.length > 0
+          ? { allowedRanks: [...c.allowedRanks] }
+          : {}),
       }));
 
     if (preparedColumns.length === 0) {
@@ -1915,14 +1948,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="px-3 py-3.5 text-xs font-semibold border-r border-[#1F2924] whitespace-nowrap min-w-[138px]">
                         Vermelha / Feriado
                       </th>
-                      {selectedSchedule.columns.map((col) => (
-                        <th
-                          key={col.id}
-                          className="px-3 py-3.5 text-xs font-semibold border-r border-[#1F2924] whitespace-nowrap min-w-[180px]"
-                        >
-                          {col.label}
-                        </th>
-                      ))}
+                      {selectedSchedule.columns.map((col) => {
+                        const rankLabel = formatColumnRanksLabel(col.allowedRanks);
+                        return (
+                          <th
+                            key={col.id}
+                            className="px-3 py-3 text-xs font-semibold border-r border-[#1F2924] whitespace-nowrap min-w-[180px]"
+                          >
+                            <div className="flex flex-col gap-0.5">
+                              <span>{col.label}</span>
+                              {rankLabel && (
+                                <span className="text-[10px] font-mono font-medium text-[#DFBE78]">
+                                  {rankLabel}
+                                </span>
+                              )}
+                            </div>
+                          </th>
+                        );
+                      })}
                       <th className="px-3 py-3.5 text-xs font-semibold whitespace-nowrap text-right">
                         Ações
                       </th>
@@ -2132,6 +2175,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                           isRedScale: entry.isRedScale,
                                           entriesBySchedule: liveEntriesBySchedule,
                                           schedule: selectedSchedule,
+                                          column: col,
                                           schedules,
                                           missions,
                                           calendarDays,
@@ -2300,6 +2344,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </motion.div>
         )}
 
+        {/* TAB 4B: ADMIN-ONLY SOLDIER DUTY & VACATION SEARCH */}
+        {activeTab === 'search' && (
+          <motion.div
+            key="tab-search"
+            variants={VIEW_VARIANTS}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            transition={TRANSITION_VIEW}
+          >
+            <SoldierSearchView
+              schedules={schedules}
+              entriesBySchedule={entriesBySchedule}
+              personnel={personnel}
+              initialQuery={initialSearchQuery}
+              todayIso={todayIso}
+              onJumpToDuty={(scheduleId, dateIso) => {
+                if (onJumpToDuty) {
+                  onJumpToDuty(scheduleId, dateIso);
+                  return;
+                }
+                setSelectedScheduleId(scheduleId);
+                setActiveTab('entries');
+              }}
+            />
+          </motion.div>
+        )}
+
         {/* TAB 5: MODULAR SCHEDULE MODELS & COLUMNS MANAGER */}
         {activeTab === 'models' && (
           <motion.div
@@ -2358,8 +2430,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <h3 className="font-display text-base font-semibold text-[#F1F5F3]">
                         {model.name}
                       </h3>
-                      <div className="pt-2.5 border-t border-[#1F2924] text-xs text-[#C8D4CD] leading-relaxed">
-                        {model.columns.map((c) => c.label).join(' · ')}
+                      <div className="pt-2.5 border-t border-[#1F2924] flex flex-wrap gap-1.5 text-xs text-[#C8D4CD]">
+                        {model.columns.map((c) => {
+                          const rankLabel = formatColumnRanksLabel(c.allowedRanks);
+                          return (
+                            <span
+                              key={c.id}
+                              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#0D1210] border border-[#1F2924] max-w-full"
+                            >
+                              <span className="truncate">{c.label}</span>
+                              {rankLabel && (
+                                <span className="font-mono text-[10px] font-semibold text-[#DFBE78] shrink-0">
+                                  ({rankLabel})
+                                </span>
+                              )}
+                            </span>
+                          );
+                        })}
                       </div>
                     </div>
 
@@ -3001,10 +3088,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               exit={{ opacity: 0, scale: 0.98, y: 4 }}
               transition={SPRING_MODAL}
               onSubmit={handleSaveModel}
-              className="w-full max-w-2xl btl-modal overflow-hidden max-h-[90vh] flex flex-col"
+              className="w-full max-w-3xl btl-modal overflow-hidden max-h-[90vh] flex flex-col"
             >
-              <div className="px-6 py-4 bg-[#161D1A] border-b border-[#1F2924] flex items-center justify-between">
-                <h3 className="font-display text-base font-semibold text-[#F1F5F3]">
+              <div className="px-5 sm:px-6 py-4 bg-[#161D1A] border-b border-[#1F2924] flex items-center justify-between gap-3">
+                <h3 className="font-display text-base font-semibold text-[#F1F5F3] truncate">
                   {editingModel.mode === 'create'
                     ? 'Cadastrar Novo Modelo de Escala'
                     : 'Editar Modelo e Colunas da Escala'}
@@ -3012,15 +3099,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => setEditingModel(null)}
-                  className="p-1.5 text-[#A4B3AB] hover:text-[#F1F5F3] hover:bg-[#1C2521] rounded-lg transition-colors cursor-pointer"
+                  className="p-1.5 text-[#A4B3AB] hover:text-[#F1F5F3] hover:bg-[#1C2521] rounded-lg transition-colors cursor-pointer shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="p-6 overflow-y-auto flex-1 space-y-5">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <label className="sm:col-span-2 space-y-1 text-xs font-semibold text-[#C8D4CD]">
+              <div className="p-5 sm:p-6 overflow-y-auto overflow-x-hidden flex-1 space-y-5">
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <label className="sm:col-span-7 min-w-0 space-y-1 text-xs font-semibold text-[#C8D4CD]">
                     <span>Nome da escala</span>
                     <input
                       type="text"
@@ -3030,33 +3117,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       value={editingModel.name}
                       onChange={(e) => setEditingModel({ ...editingModel, name: e.target.value })}
                       placeholder="Ex: Auxiliares e Supervisores"
-                      className="btl-input px-3 py-2 font-normal"
+                      className="btl-input w-full min-w-0 px-3 py-2 font-normal"
                     />
                   </label>
-                  <label className="space-y-1 text-xs font-semibold text-[#C8D4CD]">
-                    <span>Sigla / Ordem</span>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        maxLength={BLUEPRINT_LIMITS.MAX_SHORT_CODE_LEN}
-                        value={editingModel.shortCode}
-                        onChange={(e) =>
-                          setEditingModel({ ...editingModel, shortCode: e.target.value })
-                        }
-                        placeholder="Sigla"
-                        className="btl-input px-2.5 py-2 font-normal"
-                      />
-                      <input
-                        type="number"
-                        min={1}
-                        max={99}
-                        value={editingModel.order}
-                        onChange={(e) =>
-                          setEditingModel({ ...editingModel, order: Number(e.target.value) })
-                        }
-                        className="btl-input w-16 shrink-0 px-2 py-2 font-mono"
-                      />
-                    </div>
+                  <label className="sm:col-span-3 min-w-0 space-y-1 text-xs font-semibold text-[#C8D4CD]">
+                    <span>Sigla</span>
+                    <input
+                      type="text"
+                      maxLength={BLUEPRINT_LIMITS.MAX_SHORT_CODE_LEN}
+                      value={editingModel.shortCode}
+                      onChange={(e) =>
+                        setEditingModel({ ...editingModel, shortCode: e.target.value })
+                      }
+                      placeholder="Ex: AUX"
+                      className="btl-input w-full min-w-0 px-2.5 py-2 font-normal"
+                    />
+                  </label>
+                  <label className="sm:col-span-2 min-w-0 space-y-1 text-xs font-semibold text-[#C8D4CD]">
+                    <span>Ordem</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={99}
+                      value={editingModel.order}
+                      onChange={(e) =>
+                        setEditingModel({ ...editingModel, order: Number(e.target.value) })
+                      }
+                      className="btl-input w-full min-w-0 px-2.5 py-2 font-mono"
+                    />
                   </label>
                 </div>
 
@@ -3069,17 +3157,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     onChange={(e) =>
                       setEditingModel({ ...editingModel, description: e.target.value })
                     }
-                    placeholder="Breve descrição da finalidade desta planilha..."
-                    className="btl-input px-3 py-2 font-normal"
+                    placeholder="Breve descrição da finalidade desta escala..."
+                    className="btl-input w-full min-w-0 px-3 py-2 font-normal"
                   />
                 </label>
 
                 {/* Dynamic Columns Builder */}
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-[#C8D4CD]">
-                      Funções e Colunas ({editingModel.columns.length}/{BLUEPRINT_LIMITS.MAX_COLUMNS})
-                    </span>
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <span className="text-xs font-semibold text-[#C8D4CD]">
+                        Colunas / Funções do Serviço ({editingModel.columns.length})
+                      </span>
+                      <p className="text-[11px] text-[#84958C]">
+                        Defina o nome de cada função e qual posto ou graduação concorre àquela coluna.
+                      </p>
+                    </div>
                     <button
                       type="button"
                       disabled={editingModel.columns.length >= BLUEPRINT_LIMITS.MAX_COLUMNS}
@@ -3089,93 +3182,161 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           columns: [
                             ...editingModel.columns,
                             {
-                              id: `col_${Date.now().toString(36)}`,
+                              id: `col_${Date.now().toString(36)}_${editingModel.columns.length + 1}`,
                               label: '',
                               kind: 'secondary',
                             },
                           ],
                         })
                       }
-                      className="inline-flex items-center gap-1 text-xs font-medium text-[#DFBE78] hover:text-[#F1F5F3] hover:underline disabled:opacity-40 cursor-pointer"
+                      className="btl-btn btl-btn-gold min-h-[34px] px-3 py-1 text-xs shrink-0"
                     >
                       <Plus className="w-3.5 h-3.5" />
                       <span>Adicionar coluna</span>
                     </button>
                   </div>
 
-                  <div className="space-y-2">
-                    {editingModel.columns.map((col, idx) => (
-                      <div key={col.id} className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          required
-                          maxLength={64}
-                          value={col.label}
-                          onChange={(e) => {
-                            const next = [...editingModel.columns];
-                            next[idx] = { ...next[idx], label: e.target.value };
-                            setEditingModel({ ...editingModel, columns: next });
-                          }}
-                          placeholder={`Nome exato do cabeçalho #${idx + 1}`}
-                          className="btl-input flex-1 min-h-[40px] px-3 py-1.5"
-                        />
-                        <select
-                          value={col.kind}
-                          onChange={(e) => {
-                            const next = [...editingModel.columns];
-                            next[idx] = { ...next[idx], kind: e.target.value as ColumnKind };
-                            setEditingModel({ ...editingModel, columns: next });
-                          }}
-                          className="btl-select w-auto min-h-[40px] px-2.5 py-1.5 text-xs"
+                  <div className="space-y-2.5">
+                    {editingModel.columns.map((col, idx) => {
+                      const selectRankVal = encodeColumnRanksToSelectValue(col.allowedRanks);
+                      return (
+                        <div
+                          key={col.id}
+                          className="rounded-xl border border-[#24302A] bg-[#0D1210] p-3 space-y-2.5"
                         >
-                          <option value="primary">Principal</option>
-                          <option value="secondary">Função / Grupo</option>
-                          <option value="reference">Ref / Substituição</option>
-                        </select>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[11px] font-semibold text-[#DFBE78]">
+                              Coluna #{idx + 1}
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => {
+                                  const next = [...editingModel.columns];
+                                  [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                  setEditingModel({ ...editingModel, columns: next });
+                                }}
+                                className="p-1.5 text-[#A4B3AB] hover:text-[#F1F5F3] hover:bg-[#1C2521] rounded-md disabled:opacity-30 cursor-pointer transition-colors"
+                                aria-label="Mover coluna para cima"
+                                title="Mover para cima"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === editingModel.columns.length - 1}
+                                onClick={() => {
+                                  const next = [...editingModel.columns];
+                                  [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                                  setEditingModel({ ...editingModel, columns: next });
+                                }}
+                                className="p-1.5 text-[#A4B3AB] hover:text-[#F1F5F3] hover:bg-[#1C2521] rounded-md disabled:opacity-30 cursor-pointer transition-colors"
+                                aria-label="Mover coluna para baixo"
+                                title="Mover para baixo"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={editingModel.columns.length <= 1}
+                                onClick={() =>
+                                  setEditingModel({
+                                    ...editingModel,
+                                    columns: editingModel.columns.filter((_, i) => i !== idx),
+                                  })
+                                }
+                                className="p-1.5 text-[#FCA5A5] hover:bg-[#241214] disabled:opacity-30 rounded-md cursor-pointer transition-colors"
+                                aria-label="Remover coluna"
+                                title="Remover coluna"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
 
-                        <button
-                          type="button"
-                          disabled={idx === 0}
-                          onClick={() => {
-                            const next = [...editingModel.columns];
-                            [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
-                            setEditingModel({ ...editingModel, columns: next });
-                          }}
-                          className="p-2 text-[#A4B3AB] hover:text-[#F1F5F3] disabled:opacity-30 cursor-pointer"
-                          aria-label="Mover para cima"
-                        >
-                          <ArrowUp className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={idx === editingModel.columns.length - 1}
-                          onClick={() => {
-                            const next = [...editingModel.columns];
-                            [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
-                            setEditingModel({ ...editingModel, columns: next });
-                          }}
-                          className="p-2 text-[#A4B3AB] hover:text-[#F1F5F3] disabled:opacity-30 cursor-pointer"
-                          aria-label="Mover para baixo"
-                        >
-                          <ArrowDown className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={editingModel.columns.length <= 1}
-                          onClick={() =>
-                            setEditingModel({
-                              ...editingModel,
-                              columns: editingModel.columns.filter((_, i) => i !== idx),
-                            })
-                          }
-                          className="p-2 text-[#FCA5A5] hover:bg-[#241214] disabled:opacity-30 rounded-lg cursor-pointer"
-                          aria-label="Remover coluna"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ))}
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                            <label className="sm:col-span-7 min-w-0 space-y-1 text-[11px] font-medium text-[#A4B3AB]">
+                              <span>Nome da função / coluna</span>
+                              <input
+                                type="text"
+                                required
+                                maxLength={64}
+                                value={col.label}
+                                onChange={(e) => {
+                                  const next = [...editingModel.columns];
+                                  next[idx] = { ...next[idx], label: e.target.value };
+                                  setEditingModel({ ...editingModel, columns: next });
+                                }}
+                                placeholder={`Ex: Comandante da Guarda, Motorista, Segurança...`}
+                                className="btl-input w-full min-w-0 min-h-[40px] px-3 py-1.5 text-sm font-normal"
+                              />
+                            </label>
+
+                            <label className="sm:col-span-5 min-w-0 space-y-1 text-[11px] font-medium text-[#A4B3AB]">
+                              <span>Graduação que pega o serviço</span>
+                              <select
+                                value={selectRankVal}
+                                onChange={(e) => {
+                                  const nextRanks = decodeSelectValueToColumnRanks(e.target.value);
+                                  const next = [...editingModel.columns];
+                                  const updated: ScheduleColumn = { ...next[idx] };
+                                  if (nextRanks && nextRanks.length > 0) {
+                                    updated.allowedRanks = nextRanks;
+                                  } else {
+                                    delete updated.allowedRanks;
+                                  }
+                                  next[idx] = updated;
+                                  setEditingModel({ ...editingModel, columns: next });
+                                }}
+                                aria-label={`Graduação da coluna ${idx + 1}`}
+                                className="btl-select w-full min-w-0 min-h-[40px] px-2.5 py-1.5 text-xs"
+                              >
+                                <option value="">Qualquer graduação</option>
+                                <optgroup label="Posto / Graduação específica">
+                                  {MILITARY_RANKS.map((rank) => (
+                                    <option key={rank} value={rank}>
+                                      {rank}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                                <optgroup label="Grupos de graduação">
+                                  {COLUMN_RANK_PRESETS.map((preset) => (
+                                    <option key={preset.value} value={preset.value}>
+                                      {preset.label}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              </select>
+                            </label>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
+
+                  {editingModel.columns.length < BLUEPRINT_LIMITS.MAX_COLUMNS && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditingModel({
+                          ...editingModel,
+                          columns: [
+                            ...editingModel.columns,
+                            {
+                              id: `col_${Date.now().toString(36)}_${editingModel.columns.length + 1}`,
+                              label: '',
+                              kind: 'secondary',
+                            },
+                          ],
+                        })
+                      }
+                      className="w-full min-h-[40px] rounded-xl border border-dashed border-[#374840] hover:border-[#C8A45D] bg-[#0D1210]/60 hover:bg-[#161D1A] text-xs font-semibold text-[#DFBE78] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Adicionar mais uma coluna</span>
+                    </button>
+                  )}
                 </div>
 
                 {editingModel.mode === 'create' && (
@@ -3183,14 +3344,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <span className="text-xs font-semibold text-[#C8D4CD]">
                       Período inicial de datas (opcional)
                     </span>
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <input
                         type="date"
                         value={editingModel.initialStart}
                         onChange={(e) =>
                           setEditingModel({ ...editingModel, initialStart: e.target.value })
                         }
-                        className="btl-input min-h-[40px] px-3 py-1.5 font-mono"
+                        className="btl-input w-full min-w-0 min-h-[40px] px-3 py-1.5 font-mono"
                       />
                       <input
                         type="date"
@@ -3198,7 +3359,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         onChange={(e) =>
                           setEditingModel({ ...editingModel, initialEnd: e.target.value })
                         }
-                        className="btl-input min-h-[40px] px-3 py-1.5 font-mono"
+                        className="btl-input w-full min-w-0 min-h-[40px] px-3 py-1.5 font-mono"
                       />
                     </div>
                   </div>
@@ -3358,6 +3519,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       isRedScale: editingSwapCell.isRedScale,
                       entriesBySchedule: liveEntriesBySchedule,
                       schedule: selectedSchedule,
+                      column:
+                        selectedSchedule.columns.find((c) => c.id === editingSwapCell.colId) ??
+                        null,
                       schedules,
                       missions,
                       calendarDays,

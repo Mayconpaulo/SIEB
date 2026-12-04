@@ -4,6 +4,7 @@ import { Ban, Clock, Plus, TableProperties, UserCheck } from 'lucide-react';
 import { formatShortDatePt } from '../data/initialSchedules';
 import {
   computeRestOrderCandidates,
+  formatColumnRanksLabel,
   formatPersonnelDisplay,
   parseMilitaryInput,
   searchPersonnelSuggestions,
@@ -14,6 +15,7 @@ import type {
   MissionRecord,
   PersonnelProfile,
   RestOrderCandidate,
+  ScheduleColumn,
   ScheduleEntry,
   ScheduleModel,
 } from '../types/schedule';
@@ -26,6 +28,7 @@ export interface RestOrderContext {
   calendarDays?: Record<string, CalendarDayOverride>;
   defaultRankFilter?: string;
   schedule?: ScheduleModel | null;
+  column?: ScheduleColumn | null;
   schedules?: ScheduleModel[];
   onOpenFullFolga?: () => void;
 }
@@ -70,8 +73,19 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
   const [highlightedIdx, setHighlightedIdx] = useState(0);
   const [creating, setCreating] = useState(false);
   const [dropdownPos, setDropdownPos] = useState<DropdownPos | null>(null);
+  const columnAllowedRanks =
+    restOrderContext?.column?.allowedRanks && restOrderContext.column.allowedRanks.length > 0
+      ? restOrderContext.column.allowedRanks
+      : null;
+  const columnRankLabel = useMemo(
+    () => formatColumnRanksLabel(columnAllowedRanks),
+    [columnAllowedRanks]
+  );
+
   const [selectedRankFilter, setSelectedRankFilter] = useState<string>(
-    restOrderContext?.schedule
+    columnAllowedRanks
+      ? 'column'
+      : restOrderContext?.schedule
       ? 'schedule'
       : restOrderContext?.defaultRankFilter ?? 'all'
   );
@@ -93,17 +107,26 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
     );
   }, [open, availablePool]);
 
-  // Sync default filter when opening dropdown on a fresh cell (prefer schedule membership)
+  // Sync default filter when opening dropdown on a fresh cell (prefer explicit column rank -> schedule membership)
   useEffect(() => {
     if (open) {
-      if (restOrderContext?.schedule) {
+      if (columnAllowedRanks) {
+        setSelectedRankFilter('column');
+      } else if (restOrderContext?.schedule) {
         setSelectedRankFilter('schedule');
       } else {
         const def = restOrderContext?.defaultRankFilter ?? 'all';
         setSelectedRankFilter(def !== 'all' && availableRanks.includes(def) ? def : 'all');
       }
     }
-  }, [open, restOrderContext?.schedule?.id, restOrderContext?.defaultRankFilter, availableRanks]);
+  }, [
+    open,
+    columnAllowedRanks,
+    restOrderContext?.column?.id,
+    restOrderContext?.schedule?.id,
+    restOrderContext?.defaultRankFilter,
+    availableRanks,
+  ]);
 
   const trimmedValue = value.trim();
 
@@ -115,6 +138,7 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
       entriesBySchedule: restOrderContext.entriesBySchedule,
       schedules: restOrderContext.schedules,
       schedule: restOrderContext.schedule,
+      columnAllowedRanks,
       missions: restOrderContext.missions,
       calendarDays: restOrderContext.calendarDays,
       targetDate: restOrderContext.targetDate,
@@ -123,7 +147,15 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
       rankFilter: selectedRankFilter,
       excludeIds,
     });
-  }, [open, restOrderContext, availablePool, value, selectedRankFilter, excludeIds]);
+  }, [
+    open,
+    restOrderContext,
+    availablePool,
+    columnAllowedRanks,
+    value,
+    selectedRankFilter,
+    excludeIds,
+  ]);
 
   // Show ALL matching names when user starts typing (progressive narrowing), or top 60 when browsing empty
   const restCandidates = useMemo(
@@ -386,8 +418,24 @@ export const PersonnelAutocompleteInput: React.FC<PersonnelAutocompleteInputProp
                   </div>
                 </div>
 
-                {(restOrderContext.schedule || availableRanks.length > 1) && (
+                {(columnAllowedRanks || restOrderContext.schedule || availableRanks.length > 1) && (
                   <div className="flex items-center gap-1 overflow-x-auto pb-0.5 schedule-scroll">
+                    {columnAllowedRanks && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setSelectedRankFilter('column');
+                        }}
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                          selectedRankFilter === 'column'
+                            ? 'bg-[#24533C] text-[#F1F5F3] border border-[#367657]'
+                            : 'bg-[#0D1210] text-[#8CC4A7] hover:text-[#F1F5F3] border border-[#1F2924]'
+                        }`}
+                      >
+                        Função: {columnRankLabel}
+                      </button>
+                    )}
                     {restOrderContext.schedule && (
                       <button
                         type="button"

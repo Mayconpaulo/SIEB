@@ -403,6 +403,33 @@ export async function verifyAdminToken(token: string): Promise<boolean> {
   return Boolean(auth.currentUser);
 }
 
+/**
+ * Verifies against Firestore whether the browser currently holds an active authenticated
+ * administrator session. Used strictly to authorize a standalone 2nd-monitor (?view=folga) tab
+ * opened by an already-authenticated admin without exposing folga data to unauthenticated users.
+ */
+export async function restoreVerifiedAdminSession(): Promise<AdminLoginResult | null> {
+  try {
+    await auth.authStateReady();
+    const user = auth.currentUser;
+    if (!user) return null;
+
+    const snap = await getDocFromServer(doc(db, 'admins', user.uid));
+    if (!snap.exists()) return null;
+
+    const admin = parseAdminDoc(user.uid, snap.data() as Record<string, unknown>);
+    if (!admin.active) return null;
+
+    return {
+      authenticated: true,
+      token: generateSessionToken(),
+      admin,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function logoutAdminToken(_token: string, _keepalive = false): Promise<void> {
   await clearGoogleSheetsSession();
   if (auth.currentUser) {

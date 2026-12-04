@@ -66,7 +66,7 @@ service cloud.firestore {
       data.shortCode is string && data.shortCode.size() >= 1 && data.shortCode.size() <= 24 &&
       data.description is string && data.description.size() <= 400 &&
       data.order is number && data.order >= 0 && data.order <= 999 &&
-      data.columns is list && data.columns.size() >= 1 && data.columns.size() <= 20 &&
+      data.columns is list && data.columns.size() >= 1 && data.columns.size() <= 50 &&
       data.columns[0] is map &&
       data.active is bool &&
       data.createdAt is timestamp &&
@@ -87,7 +87,7 @@ service cloud.firestore {
       data.dayOfWeek in ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'] &&
       data.isRedScale is bool &&
       data.holidayLabel is string && data.holidayLabel.size() <= 60 &&
-      data.assignments is map && data.assignments.keys().size() <= 25 &&
+      data.assignments is map && data.assignments.keys().size() <= 60 &&
       data.notes is string && data.notes.size() <= 300 &&
       data.updatedAt is timestamp;
     }
@@ -311,8 +311,8 @@ service cloud.firestore {
     }
 
     match /calendar_days/{dateId} {
-      allow get: if isValidDateId(dateId) && (resource == null || existing().active == true || isAdmin());
-      allow list: if existing().active == true || isAdmin();
+      allow get: if isAdmin() && isValidDateId(dateId);
+      allow list: if isAdmin() && existing().active == true;
 
       allow create: if isAdmin() &&
         isValidDateId(dateId) &&
@@ -355,8 +355,8 @@ service cloud.firestore {
     }
 
     match /leaves/{leaveId} {
-      allow get: if isValidId(leaveId) && (resource == null || existing().status == 'active' || isAdmin());
-      allow list: if existing().status == 'active' || isAdmin();
+      allow get: if isAdmin() && isValidId(leaveId);
+      allow list: if isAdmin() && existing().status in ['active', 'cancelled'];
 
       allow create: if isAdmin() &&
         isValidId(leaveId) &&

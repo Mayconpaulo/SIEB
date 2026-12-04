@@ -38,20 +38,40 @@ function formatTimestamp(val: unknown): string {
   return new Date().toISOString();
 }
 
+function sanitizeAllowedRanks(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const item of raw) {
+    const trimmed = String(item ?? '')
+      .trim()
+      .slice(0, BLUEPRINT_LIMITS.MAX_RANK_LEN);
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    clean.push(trimmed);
+    if (clean.length >= 12) break;
+  }
+  return clean.length > 0 ? clean : undefined;
+}
+
 function sanitizeColumns(columns: ScheduleColumn[]): ScheduleColumn[] {
   return columns
     .filter((c) => c.label.trim().length > 0 && BLUEPRINT_LIMITS.ID_REGEX.test(c.id))
     .slice(0, BLUEPRINT_LIMITS.MAX_COLUMNS)
-    .map((c) => ({
-      id: c.id.slice(0, 64),
-      label: c.label.trim().slice(0, 64),
-      kind: c.kind === 'primary' || c.kind === 'reference' ? c.kind : 'secondary',
-    }));
+    .map((c) => {
+      const allowedRanks = sanitizeAllowedRanks(c.allowedRanks);
+      return {
+        id: c.id.slice(0, 64),
+        label: c.label.trim().slice(0, 64),
+        kind: c.kind === 'primary' || c.kind === 'reference' ? c.kind : 'secondary',
+        ...(allowedRanks ? { allowedRanks } : {}),
+      };
+    });
 }
 
 function sanitizeAssignments(assignments: Record<string, string>): Record<string, string> {
   const clean: Record<string, string> = {};
-  const keys = Object.keys(assignments).slice(0, 25);
+  const keys = Object.keys(assignments).slice(0, 60);
   for (const key of keys) {
     if (!BLUEPRINT_LIMITS.ID_REGEX.test(key)) continue;
     clean[key] = String(assignments[key] ?? '')
@@ -97,7 +117,20 @@ export function subscribeToSchedules(
           shortCode: String(d.shortCode ?? ''),
           description: String(d.description ?? ''),
           order: typeof d.order === 'number' ? d.order : 99,
-          columns: Array.isArray(d.columns) ? (d.columns as ScheduleColumn[]) : [],
+          columns: Array.isArray(d.columns)
+            ? (d.columns as ScheduleColumn[]).map((col) => {
+                const allowedRanks = sanitizeAllowedRanks(col?.allowedRanks);
+                return {
+                  id: String(col?.id ?? ''),
+                  label: String(col?.label ?? ''),
+                  kind:
+                    col?.kind === 'primary' || col?.kind === 'reference'
+                      ? col.kind
+                      : 'secondary',
+                  ...(allowedRanks ? { allowedRanks } : {}),
+                };
+              })
+            : [],
           active: Boolean(d.active),
           createdAt: formatTimestamp(d.createdAt),
           updatedAt: formatTimestamp(d.updatedAt),

@@ -6,6 +6,7 @@ export interface ScheduleColumn {
   id: string;
   label: string;
   kind: ColumnKind;
+  allowedRanks?: string[]; // Optional rank(s) eligible to pull this specific function/column
 }
 
 export interface ScheduleModel {
@@ -253,7 +254,7 @@ export const BLUEPRINT_LIMITS = {
   MAX_NORMALIZED_KEY_LEN: 140,
   MAX_SHORT_CODE_LEN: 24,
   MAX_DESC_LEN: 400,
-  MAX_COLUMNS: 20,
+  MAX_COLUMNS: 50,
   MAX_HOLIDAY_LEN: 60,
   MAX_NOTES_LEN: 300,
   MAX_ASSIGNMENT_LEN: 120,

@@ -30,7 +30,7 @@
         },
         "columns": {
           "type": "array",
-          "description": "Lista ordenada de colunas de função (até 20 colunas por escala)."
+          "description": "Lista ordenada de colunas de função (até 50 colunas por escala, com graduação opcional em allowedRanks)."
         },
         "active": {
           "type": "boolean"

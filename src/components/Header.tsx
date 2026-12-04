@@ -5,14 +5,12 @@ import {
   Home,
   Lock,
   LogOut,
-  Search,
   ShieldCheck,
-  TableProperties,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { SPRING_TAB } from '../lib/motion';
 
-export type AppView = 'home' | 'schedules' | 'missions' | 'matrix' | 'search' | 'admin';
+export type AppView = 'home' | 'schedules' | 'missions' | 'admin';
 
 interface HeaderProps {
   activeView: AppView;
@@ -26,8 +24,6 @@ const NAV_ITEMS: { id: Exclude<AppView, 'admin'>; label: string }[] = [
   { id: 'home', label: 'Início' },
   { id: 'schedules', label: 'Escalas' },
   { id: 'missions', label: 'Missões' },
-  { id: 'matrix', label: 'Planilha' },
-  { id: 'search', label: 'Buscar Militar' },
 ];
 
 export const Header: React.FC<HeaderProps> = ({
@@ -142,8 +138,6 @@ export const MobileBottomNav: React.FC<{
     { id: 'home', label: 'Início', icon: <Home className="w-[17px] h-[17px]" />, action: () => onNavigate('home') },
     { id: 'schedules', label: 'Escalas', icon: <CalendarDays className="w-[17px] h-[17px]" />, action: () => onNavigate('schedules') },
     { id: 'missions', label: 'Missões', icon: <Briefcase className="w-[17px] h-[17px]" />, action: () => onNavigate('missions') },
-    { id: 'matrix', label: 'Planilha', icon: <TableProperties className="w-[17px] h-[17px]" />, action: () => onNavigate('matrix') },
-    { id: 'search', label: 'Buscar', icon: <Search className="w-[17px] h-[17px]" />, action: () => onNavigate('search') },
     {
       id: 'admin',
       label: 'Admin',
@@ -162,7 +156,7 @@ export const MobileBottomNav: React.FC<{
       aria-label="Navegação móvel"
       className="md:hidden fixed bottom-0 left-0 right-0 z-30 btl-nav-bar border-t border-[#1F2924] pb-[env(safe-area-inset-bottom)]"
     >
-      <div className="grid grid-cols-6 h-14">
+      <div className="grid grid-cols-4 h-14">
         {items.map((item) => {
           const isActive = activeView === item.id;
           return (
