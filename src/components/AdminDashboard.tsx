@@ -134,7 +134,6 @@ import {
 import { DynamicMatrixView } from './DynamicMatrixView';
 import { FolgaTablePopupModal } from './FolgaTablePopupModal';
 import { GuesImportModal } from './GuesImportModal';
-import { MultiAssignSeniorityModal } from './MultiAssignSeniorityModal';
 import { PersonnelAutocompleteInput } from './PersonnelAutocompleteInput';
 import { SoldierSearchView } from './SoldierSearchView';
 import { SpreadsheetNovDecImportModal } from './SpreadsheetNovDecImportModal';
@@ -363,8 +362,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [filterDateFrom, setFilterDateFrom] = useState('');
   const [filterDateTo, setFilterDateTo] = useState('');
 
-  // Multi-Assign by Seniority modal, GUEs PDF Import modal, Spreadsheet Nov/Dec Import & Folga Pop-up
-  const [multiAssignDate, setMultiAssignDate] = useState<string | null>(null);
+  // GUEs PDF Import modal, Spreadsheet Nov/Dec Import & Folga Pop-up
   const [showGuesImportModal, setShowGuesImportModal] = useState(false);
   const [showSpreadsheetImportModal, setShowSpreadsheetImportModal] = useState(false);
   const [showFolgaPopup, setShowFolgaPopup] = useState(false);
@@ -721,11 +719,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return count;
   }, [filteredDraftEntries, modifiedDatesSet]);
 
-  const multiAssignEntry = useMemo(
-    () => (multiAssignDate ? draftEntries.find((e) => e.date === multiAssignDate) ?? null : null),
-    [multiAssignDate, draftEntries]
-  );
-
   const stepAdminMonth = (delta: number) => {
     setFilterDateFrom('');
     setFilterDateTo('');
@@ -735,16 +728,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const next = new Date(baseY, baseM0 + delta, 1);
     setFilterYear(String(next.getFullYear()));
     setFilterMonth(String(next.getMonth() + 1).padStart(2, '0'));
-  };
-
-  const applyMultiAssignPatch = (date: string, assignmentsPatch: Record<string, string>) => {
-    setDraftEntries((prev) =>
-      prev.map((row) =>
-        row.date === date
-          ? { ...row, assignments: { ...row.assignments, ...assignmentsPatch } }
-          : row
-      )
-    );
   };
 
   // Continuously persist unsaved schedule cell edits so an auto-update reload never loses typed cells
@@ -1942,8 +1925,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <table className="w-full border-collapse text-left">
                   <thead>
                     <tr className="bg-[#161D1A] text-[#F1F5F3] border-b border-[#28352F]">
-                      <th className="sticky left-0 z-20 bg-[#161D1A] px-3 py-3.5 text-xs font-semibold border-r border-[#28352F] whitespace-nowrap min-w-[202px]">
-                        Escalar / Data
+                      <th className="sticky left-0 z-20 bg-[#161D1A] px-3 py-3.5 text-xs font-semibold border-r border-[#28352F] whitespace-nowrap min-w-[162px]">
+                        Data
                       </th>
                       <th className="px-3 py-3.5 text-xs font-semibold border-r border-[#1F2924] whitespace-nowrap min-w-[138px]">
                         Vermelha / Feriado
@@ -1984,13 +1967,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     ) : (
                       filteredDraftEntries.map((entry) => {
                         const isDirty = modifiedDatesSet.has(entry.date);
-                        const openColumnsCount = selectedSchedule.columns.filter(
-                          (col) => !isNoServiceMarker(entry.assignments[col.id] ?? '')
-                        ).length;
-                        const allColumnsLocked = openColumnsCount === 0;
-                        const partiallyLocked =
-                          openColumnsCount > 0 &&
-                          openColumnsCount < selectedSchedule.columns.length;
                         return (
                           <tr
                             key={entry.date}
@@ -2012,50 +1988,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               }`}
                             >
                               <div className="flex items-center justify-between gap-1.5">
-                                <div className="flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    disabled={allColumnsLocked}
-                                    title={
-                                      allColumnsLocked
-                                        ? 'Todas as vagas desta data estão bloqueadas com X (sem serviço)'
-                                        : `Escalar até ${openColumnsCount} militar(es) por antiguidade nesta data`
-                                    }
-                                    aria-label={`Escalar por antiguidade em ${entry.date}`}
-                                    onClick={() => !allColumnsLocked && setMultiAssignDate(entry.date)}
-                                    className={`inline-flex items-center justify-center gap-0.5 h-7 rounded-md border transition-colors shrink-0 ${
-                                      allColumnsLocked
-                                        ? 'w-7 bg-[#1D2228] border-[#47525E] text-[#64748B] cursor-not-allowed'
-                                        : partiallyLocked
-                                        ? 'px-1.5 bg-[#13281E] hover:bg-[#1A392A] border-[#2D6248] text-[#DFBE78] cursor-pointer'
-                                        : 'w-7 bg-[#13281E] hover:bg-[#1A392A] border-[#2D6248] text-[#DFBE78] cursor-pointer'
-                                    }`}
-                                  >
-                                    {allColumnsLocked ? (
-                                      <Lock className="w-3 h-3" />
-                                    ) : (
-                                      <>
-                                        <Users className="w-3.5 h-3.5" />
-                                        {partiallyLocked && (
-                                          <span className="font-mono text-[10px] font-bold leading-none">
-                                            {openColumnsCount}
-                                          </span>
-                                        )}
-                                      </>
-                                    )}
-                                  </button>
-                                  <span
-                                    className={`font-mono text-xs font-semibold tabular-nums ${
-                                      entry.isRedScale
-                                        ? 'text-[#FCA5A5]'
-                                        : isDirty
-                                        ? 'text-[#DFBE78]'
-                                        : 'text-[#F1F5F3]'
-                                    }`}
-                                  >
-                                    {formatShortDatePt(entry.date)} ({entry.dayOfWeek})
-                                  </span>
-                                </div>
+                                <span
+                                  className={`font-mono text-xs font-semibold tabular-nums ${
+                                    entry.isRedScale
+                                      ? 'text-[#FCA5A5]'
+                                      : isDirty
+                                      ? 'text-[#DFBE78]'
+                                      : 'text-[#F1F5F3]'
+                                  }`}
+                                >
+                                  {formatShortDatePt(entry.date)} ({entry.dayOfWeek})
+                                </span>
                                 <button
                                   type="button"
                                   title="Alterar data desta linha"
@@ -3642,21 +3585,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
-
-      {/* Multi-Assign Personnel by Official Seniority Modal */}
-      <MultiAssignSeniorityModal
-        isOpen={Boolean(multiAssignEntry)}
-        onClose={() => setMultiAssignDate(null)}
-        schedule={selectedSchedule}
-        schedules={schedules}
-        entry={multiAssignEntry}
-        personnel={personnel}
-        entriesBySchedule={liveEntriesBySchedule}
-        missions={missions}
-        calendarDays={calendarDays}
-        onApply={applyMultiAssignPatch}
-        onOpenFullFolga={() => setShowFolgaPopup(true)}
-      />
 
       {/* Full Folga Table Pop-Up + Second-Monitor Pop-Out */}
       <FolgaTablePopupModal
