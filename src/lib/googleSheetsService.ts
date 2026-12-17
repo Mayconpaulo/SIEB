@@ -49,6 +49,22 @@ interface DriveFileMeta {
   id: string;
   name: string;
   mimeType: string;
+  modifiedTime?: string;
+  version?: string;
+  headRevisionId?: string;
+}
+
+export interface LinkedSpreadsheetRevision {
+  fileId: string;
+  fileName: string;
+  fileFormat: 'xlsx' | 'google_sheet';
+  modifiedTime: string;
+  version: string;
+  revisionKey: string;
+}
+
+function buildRevisionKey(meta: DriveFileMeta): string {
+  return `${meta.version ?? ''}|${meta.modifiedTime ?? ''}|${meta.headRevisionId ?? ''}`;
 }
 
 export class GoogleSheetsAuthError extends Error {
@@ -90,9 +106,10 @@ async function sheetsFetch<T>(
 
 async function fetchDriveFileMeta(fileId: string, accessToken: string): Promise<DriveFileMeta> {
   const res = await fetch(
-    `${DRIVE_API_BASE}/${fileId}?fields=id,name,mimeType&supportsAllDrives=true`,
+    `${DRIVE_API_BASE}/${fileId}?fields=id,name,mimeType,modifiedTime,version,headRevisionId&supportsAllDrives=true`,
     {
       headers: { Authorization: `Bearer ${accessToken}` },
+      cache: 'no-store',
     }
   );
   if (res.status === 401 || res.status === 403) {
@@ -109,9 +126,28 @@ async function fetchDriveFileMeta(fileId: string, accessToken: string): Promise<
   return (await res.json()) as DriveFileMeta;
 }
 
+/**
+ * Lightweight (~200 byte) metadata check against Google Drive to detect whether the
+ * linked spreadsheet was modified externally since our last sync.
+ */
+export async function checkLinkedSpreadsheetRevision(
+  accessToken: string
+): Promise<LinkedSpreadsheetRevision> {
+  const meta = await fetchDriveFileMeta(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
+  return {
+    fileId: meta.id,
+    fileName: meta.name,
+    fileFormat: meta.mimeType === GOOGLE_SHEET_MIME ? 'google_sheet' : 'xlsx',
+    modifiedTime: meta.modifiedTime ?? '',
+    version: meta.version ?? '',
+    revisionKey: buildRevisionKey(meta),
+  };
+}
+
 async function downloadDriveExcelBuffer(fileId: string, accessToken: string): Promise<ArrayBuffer> {
   const res = await fetch(`${DRIVE_API_BASE}/${fileId}?alt=media&supportsAllDrives=true`, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    cache: 'no-store',
   });
   if (res.status === 401 || res.status === 403) {
     throw new GoogleSheetsAuthError(
@@ -131,9 +167,9 @@ async function uploadDriveExcelBuffer(
   fileId: string,
   accessToken: string,
   buffer: ArrayBuffer
-): Promise<void> {
+): Promise<DriveFileMeta | null> {
   const res = await fetch(
-    `${DRIVE_UPLOAD_BASE}/${fileId}?uploadType=media&supportsAllDrives=true`,
+    `${DRIVE_UPLOAD_BASE}/${fileId}?uploadType=media&supportsAllDrives=true&fields=id,name,mimeType,modifiedTime,version,headRevisionId`,
     {
       method: 'PATCH',
       headers: {
@@ -153,6 +189,11 @@ async function uploadDriveExcelBuffer(
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw new Error(`Erro ao gravar planilha no Google Drive (${res.status}): ${body.slice(0, 180)}`);
+  }
+  try {
+    return (await res.json()) as DriveFileMeta;
+  } catch {
+    return null;
   }
 }
 
@@ -628,6 +669,7 @@ export interface GoogleSheetsSyncSummary {
   unmatchedCount: number;
   fileFormat: 'xlsx' | 'google_sheet';
   fileName: string;
+  revisionKey?: string;
 }
 
 interface DutyDetailForSheet {
@@ -1382,10 +1424,14 @@ function detectSectionNameAndRankCols(
 function detectGridSections(
   rows: ParsedCell[][],
   tabTitle = '',
-  personnel: PersonnelProfile[] = []
+  personnel: PersonnelProfile[] = [],
+  dateWindow?: { start: string; end?: string }
 ): DetectedSectionLayout[] {
   if (rows.length < 2) return [];
   const defaultYear = inferSheetFallbackYear(rows, tabTitle);
+  const winStart = dateWindow?.start ?? IMPORT_WINDOW_START;
+  const winEnd = dateWindow?.end;
+  const inTargetWindow = (d: string) => d >= winStart && (!winEnd || d <= winEnd);
 
   const rowDateCandidates: {
     rowIndex: number;
@@ -1402,32 +1448,22 @@ function detectGridSections(
 
     // 2. Short dates (DD/MM, DD/MMM) with inferred fallback year
     const shortCols = extractDateColsFromRow(row, defaultYear);
-    const fullNovDec = bestCols.filter(
-      (x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END
-    ).length;
-    const shortNovDec = shortCols.filter(
-      (x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END
-    ).length;
-    if (shortNovDec > fullNovDec || (shortNovDec === fullNovDec && shortCols.length > bestCols.length)) {
+    const fullInWin = bestCols.filter((x) => inTargetWindow(x.date)).length;
+    const shortInWin = shortCols.filter((x) => inTargetWindow(x.date)).length;
+    if (shortInWin > fullInWin || (shortInWin === fullInWin && shortCols.length > bestCols.length)) {
       bestCols = shortCols;
     }
 
     // 3. Month-banner row above + day numbers 1..31 on row r
     const bannerCols = extractDayNumberRowWithBanners(rows, r, tabTitle, defaultYear);
-    const curNovDec = bestCols.filter(
-      (x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END
-    ).length;
-    const banNovDec = bannerCols.filter(
-      (x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END
-    ).length;
-    if (banNovDec > curNovDec || (banNovDec === curNovDec && bannerCols.length > bestCols.length)) {
+    const curInWin = bestCols.filter((x) => inTargetWindow(x.date)).length;
+    const banInWin = bannerCols.filter((x) => inTargetWindow(x.date)).length;
+    if (banInWin > curInWin || (banInWin === curInWin && bannerCols.length > bestCols.length)) {
       bestCols = bannerCols;
     }
 
     if (bestCols.length >= 5) {
-      const novDecCount = bestCols.filter(
-        (x) => x.date >= IMPORT_WINDOW_START && x.date <= IMPORT_WINDOW_END
-      ).length;
+      const novDecCount = bestCols.filter((x) => inTargetWindow(x.date)).length;
       rowDateCandidates.push({
         rowIndex: r,
         dateCols: bestCols,
@@ -1835,7 +1871,11 @@ export async function syncScheduleChangesToGoogleSheets(
         : new Uint8Array(outBuffer as ArrayBufferView['buffer'] extends never ? never : Uint8Array);
     const arrayBuf = new ArrayBuffer(bytes.byteLength);
     new Uint8Array(arrayBuf).set(bytes);
-    await uploadDriveExcelBuffer(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken, arrayBuf);
+    const uploadedMeta = await uploadDriveExcelBuffer(
+      BACKUP_SCHEDULE_SPREADSHEET_ID,
+      accessToken,
+      arrayBuf
+    );
 
     let totalTargetDuties = 0;
     for (const date of datesToSync) {
@@ -1856,6 +1896,7 @@ export async function syncScheduleChangesToGoogleSheets(
       unmatchedCount: Math.max(0, totalTargetDuties - matchedDutyKeys.size),
       fileFormat: 'xlsx',
       fileName: fileMeta.name,
+      revisionKey: uploadedMeta ? buildRevisionKey(uploadedMeta) : buildRevisionKey(fileMeta),
     };
   }
 
@@ -2159,6 +2200,14 @@ export async function syncScheduleChangesToGoogleSheets(
     totalTargetDuties += seen.size;
   }
 
+  let postWriteRevisionKey = buildRevisionKey(fileMeta);
+  try {
+    const refreshedMeta = await fetchDriveFileMeta(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
+    postWriteRevisionKey = buildRevisionKey(refreshedMeta);
+  } catch {
+    // Ignore metadata refresh failure; write already succeeded
+  }
+
   return {
     updatedFolgaCells,
     restoredFolgaCells,
@@ -2167,6 +2216,7 @@ export async function syncScheduleChangesToGoogleSheets(
     unmatchedCount: Math.max(0, totalTargetDuties - matchedDutyKeys.size),
     fileFormat: 'google_sheet',
     fileName: fileMeta.name,
+    revisionKey: postWriteRevisionKey,
   };
 }
 
@@ -2218,6 +2268,28 @@ export interface SpreadsheetNovDecImportPreview {
   vacations: ImportedVacationEntry[];
   folgaBaselines: ImportedFolgaBaseline[];
   unmatchedNames: { tabTitle: string; rawName: string }[];
+  scannedDatesByPersonId?: Record<string, string[]>;
+}
+
+export interface MirrorScheduleCellUpdate {
+  scheduleId: string;
+  scheduleName: string;
+  date: string;
+  colId: string;
+  colLabel: string;
+  newValue: string;
+  isRedScale?: boolean;
+  holidayLabel?: string;
+  notes?: string;
+}
+
+export interface LinkedSpreadsheetPullResult {
+  revisionKey: string;
+  modifiedTime: string;
+  fileName: string;
+  fileFormat: 'xlsx' | 'google_sheet';
+  analysis: SpreadsheetNovDecImportPreview;
+  mirrorUpdates: MirrorScheduleCellUpdate[];
 }
 
 function isDutyMarkerText(rawText: string): boolean {
@@ -2310,24 +2382,29 @@ interface ParsedTabGrid {
   rows: ParsedCell[][];
 }
 
-function analyzeParsedTabsForNovDec2026(
+function analyzeParsedTabs(
   fileName: string,
   fileFormat: 'xlsx' | 'google_sheet',
   parsedTabs: ParsedTabGrid[],
-  personnel: PersonnelProfile[]
+  personnel: PersonnelProfile[],
+  options?: { windowStart?: string; windowEnd?: string }
 ): SpreadsheetNovDecImportPreview {
+  const windowStart = options?.windowStart ?? IMPORT_WINDOW_START;
+  const windowEnd = options?.windowEnd;
+
   const tabsSummary: SpreadsheetTabImportSummary[] = [];
   const skippedTabs: SpreadsheetSkippedTabInfo[] = [];
   const duties: ImportedDutyAssignment[] = [];
   const seenDutyPersonDates = new Set<string>();
   const dutyCountByPersonTab = new Map<string, number>();
+  const scannedDatesByPerson = new Map<string, Set<string>>();
   const vacationsByPerson = new Map<
     string,
     { person: PersonnelProfile; tabTitle: string; dates: string[] }
   >();
   const folgaBaselineByPerson = new Map<
     string,
-    ImportedFolgaBaseline & { hasNovDecDuties: boolean }
+    ImportedFolgaBaseline & { hasWindowDuties: boolean }
   >();
   const unmatchedMap = new Map<string, { tabTitle: string; rawName: string }>();
 
@@ -2337,7 +2414,10 @@ function analyzeParsedTabsForNovDec2026(
       continue;
     }
 
-    const sections = detectGridSections(tab.rows, tab.title, personnel);
+    const sections = detectGridSections(tab.rows, tab.title, personnel, {
+      start: windowStart,
+      end: windowEnd,
+    });
     if (sections.length === 0) {
       skippedTabs.push({
         tabTitle: tab.title,
@@ -2347,26 +2427,26 @@ function analyzeParsedTabsForNovDec2026(
     }
 
     const allDatesOnTab = sections.flatMap((s) => s.dateCols.map((d) => d.date)).sort();
-    const sectionsWithNovDec = sections
+    const sectionsInWindow = sections
       .map((sec) => {
-        const novDecCols = sec.dateCols
-          .filter((d) => d.date >= IMPORT_WINDOW_START && d.date <= IMPORT_WINDOW_END)
+        const windowCols = sec.dateCols
+          .filter((d) => d.date >= windowStart && (!windowEnd || d.date <= windowEnd))
           .sort((a, b) => a.date.localeCompare(b.date) || a.colIndex - b.colIndex);
         const preWindowCols = sec.dateCols
-          .filter((d) => d.date < IMPORT_WINDOW_START)
+          .filter((d) => d.date < windowStart)
           .sort((a, b) => b.date.localeCompare(a.date));
-        return { sec, novDecCols, preWindowCols };
+        return { sec, windowCols, preWindowCols };
       })
-      .filter((x) => x.novDecCols.length > 0);
+      .filter((x) => x.windowCols.length > 0);
 
-    if (sectionsWithNovDec.length === 0) {
+    if (sectionsInWindow.length === 0) {
       const minD = allDatesOnTab[0];
       const maxD = allDatesOnTab[allDatesOnTab.length - 1];
       skippedTabs.push({
         tabTitle: tab.title,
         reason: minD
-          ? `Datas encontradas (${formatIsoDateBrShort(minD)} a ${formatIsoDateBrShort(maxD)}) estão fora de Nov/Dez 2026.`
-          : 'Nenhuma data de Novembro ou Dezembro de 2026 encontrada.',
+          ? `Datas encontradas (${formatIsoDateBrShort(minD)} a ${formatIsoDateBrShort(maxD)}) estão fora do período selecionado.`
+          : 'Nenhuma data do período encontrada.',
       });
       continue;
     }
@@ -2377,8 +2457,8 @@ function analyzeParsedTabsForNovDec2026(
     const tabFolgaPersonIds = new Set<string>();
     let tabDutiesCount = 0;
 
-    for (const { sec, novDecCols, preWindowCols } of sectionsWithNovDec) {
-      for (const nd of novDecCols) tabUniqueDates.add(nd.date);
+    for (const { sec, windowCols, preWindowCols } of sectionsInWindow) {
+      for (const wc of windowCols) tabUniqueDates.add(wc.date);
 
       let lastSeenRank = '';
 
@@ -2419,7 +2499,7 @@ function analyzeParsedTabsForNovDec2026(
           continue;
         }
 
-        const effectiveRankPart = rawRankPart || (sec.rankColIndex !== null ? lastSeenRank : lastSeenRank);
+        const effectiveRankPart = rawRankPart || lastSeenRank;
         const rawName = [effectiveRankPart, primaryName].filter(Boolean).join(' ').trim();
         const ident = matchSoldierLabelToPersonnel(
           rawName,
@@ -2436,14 +2516,21 @@ function analyzeParsedTabsForNovDec2026(
         const person = ident.person;
         tabMatchedPersonIds.add(person.id);
 
+        let personScannedSet = scannedDatesByPerson.get(person.id);
+        if (!personScannedSet) {
+          personScannedSet = new Set<string>();
+          scannedDatesByPerson.set(person.id, personScannedSet);
+        }
+
         const personVacDates: string[] = [];
         let seenDutyInWindow = false;
         let personDutiesThisRow = 0;
         let baselineCandidate: ImportedFolgaBaseline | null = null;
         let prevWasDuty = false;
 
-        for (let idx = 0; idx < novDecCols.length; idx += 1) {
-          const { date, colIndex } = novDecCols[idx];
+        for (let idx = 0; idx < windowCols.length; idx += 1) {
+          const { date, colIndex } = windowCols[idx];
+          personScannedSet.add(date);
           const cell = rowCells[colIndex] ?? {
             value: '',
             formattedText: '',
@@ -2465,7 +2552,7 @@ function analyzeParsedTabsForNovDec2026(
           let isZeroIndexedDuty = false;
           if (folgaNum === 0 && !prevWasDuty) {
             const nextDateIso = addDaysIso(date, 1);
-            const nextCol = novDecCols.find(
+            const nextCol = windowCols.find(
               (nc, ncIdx) => ncIdx > idx && nc.date === nextDateIso
             );
             if (nextCol) {
@@ -2497,7 +2584,7 @@ function analyzeParsedTabsForNovDec2026(
 
           prevWasDuty = false;
 
-          // 3. First positive numeric folga BEFORE first Nov/Dec duty -> Baseline folga seed date
+          // 3. First positive numeric folga BEFORE first duty in window -> Baseline folga seed date
           if (!seenDutyInWindow && !baselineCandidate) {
             if (Number.isInteger(folgaNum) && folgaNum >= 1 && folgaNum <= 500) {
               baselineCandidate = {
@@ -2511,7 +2598,7 @@ function analyzeParsedTabsForNovDec2026(
           }
         }
 
-        // Fallback baseline from last pre-Nov column (e.g. 2026-10-31) if Nov/Dec had no number before first SV
+        // Fallback baseline from last pre-window column (e.g. 2026-10-31) if window had no number before first SV
         if (!baselineCandidate && preWindowCols.length > 0) {
           for (const preCol of preWindowCols.slice(0, 7)) {
             const preCell = rowCells[preCol.colIndex];
@@ -2540,13 +2627,13 @@ function analyzeParsedTabsForNovDec2026(
           const curHasDuties = personDutiesThisRow > 0;
           const shouldReplace =
             !existingBase ||
-            (curHasDuties && !existingBase.hasNovDecDuties) ||
-            (curHasDuties === existingBase.hasNovDecDuties &&
+            (curHasDuties && !existingBase.hasWindowDuties) ||
+            (curHasDuties === existingBase.hasWindowDuties &&
               baselineCandidate.computedFolgaSeedDate > existingBase.computedFolgaSeedDate);
           if (shouldReplace) {
             folgaBaselineByPerson.set(person.id, {
               ...baselineCandidate,
-              hasNovDecDuties: curHasDuties,
+              hasWindowDuties: curHasDuties,
             });
             tabFolgaPersonIds.add(person.id);
           }
@@ -2596,6 +2683,11 @@ function analyzeParsedTabsForNovDec2026(
     });
   }
 
+  const scannedDatesByPersonId: Record<string, string[]> = {};
+  for (const [pid, set] of scannedDatesByPerson.entries()) {
+    scannedDatesByPersonId[pid] = Array.from(set).sort();
+  }
+
   return {
     fileName,
     fileFormat,
@@ -2605,18 +2697,14 @@ function analyzeParsedTabsForNovDec2026(
     duties,
     vacations,
     folgaBaselines: Array.from(folgaBaselineByPerson.values()).map(
-      ({ hasNovDecDuties: _ignored, ...rest }) => rest
+      ({ hasWindowDuties: _ignored, ...rest }) => rest
     ),
     unmatchedNames: Array.from(unmatchedMap.values()),
+    scannedDatesByPersonId,
   };
 }
 
-/** Parses a local or Drive-downloaded `.xlsx` ArrayBuffer for Nov & Dec 2026 generic SV, folgas, and black-cell vacations */
-export async function parseNovDec2026FromExcelBuffer(
-  buffer: ArrayBuffer,
-  fileName: string,
-  personnel: PersonnelProfile[]
-): Promise<SpreadsheetNovDecImportPreview> {
+async function parseExcelBufferToTabs(buffer: ArrayBuffer): Promise<ParsedTabGrid[]> {
   const ExcelJSLib = await loadExcelJS();
   const workbook = new ExcelJSLib.Workbook();
   await workbook.xlsx.load(buffer);
@@ -2645,27 +2733,10 @@ export async function parseNovDec2026FromExcelBuffer(
     }
     parsedTabs.push({ title: ws.name, rows });
   }
-
-  return analyzeParsedTabsForNovDec2026(fileName, 'xlsx', parsedTabs, personnel);
+  return parsedTabs;
 }
 
-/**
- * Fetches the linked workbook (`1jBjur4nCx9KN-SzaXZiL3c6CRZ00po_7`) directly from Google Drive / Sheets
- * and extracts strictly November & December 2026 generic SV dates, baseline folgas, and black-shaded Férias
- * for ALL rank & Adjunto tabs in the workbook (leaving specific service tables untouched).
- */
-export async function importNovDec2026FromLinkedSpreadsheet(
-  accessToken: string,
-  personnel: PersonnelProfile[]
-): Promise<SpreadsheetNovDecImportPreview> {
-  const fileMeta = await fetchDriveFileMeta(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
-
-  if (fileMeta.mimeType !== GOOGLE_SHEET_MIME) {
-    const buffer = await downloadDriveExcelBuffer(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
-    return await parseNovDec2026FromExcelBuffer(buffer, fileMeta.name, personnel);
-  }
-
-  // Native Google Sheets API v4 with includeGridData=true to read cell colors (black = Férias), values & notes across all tabs
+async function fetchGoogleSheetAsParsedTabs(accessToken: string): Promise<ParsedTabGrid[]> {
   const fields = encodeURIComponent(
     'sheets(properties(title),data(rowData(values(effectiveValue,userEnteredValue,formattedValue,note,effectiveFormat(backgroundColor,backgroundColorStyle),userEnteredFormat(backgroundColor,backgroundColorStyle)))))'
   );
@@ -2729,11 +2800,174 @@ export async function importNovDec2026FromLinkedSpreadsheet(
     );
     parsedTabs.push({ title, rows });
   }
+  return parsedTabs;
+}
 
-  return analyzeParsedTabsForNovDec2026(
-    fileMeta.name,
-    'google_sheet',
-    parsedTabs,
-    personnel
+/**
+ * Parses optional schedule cell edits from the `Escalas SIEB` mirror tab (if present and edited directly).
+ * Only proposes non-empty additions or value updates for matching schedules & columns (never deletes missing rows).
+ */
+function parseMirrorSheetScheduleUpdates(
+  parsedTabs: ParsedTabGrid[],
+  schedules: ScheduleModel[],
+  entriesBySchedule: Record<string, ScheduleEntry[]>
+): MirrorScheduleCellUpdate[] {
+  const mirrorTab = parsedTabs.find(
+    (t) => normalizeMilitaryText(t.title) === normalizeMilitaryText(BACKUP_MIRROR_SHEET_TITLE)
   );
+  if (!mirrorTab || mirrorTab.rows.length < 2) return [];
+
+  const scheduleByName = new Map<string, ScheduleModel>();
+  for (const s of schedules) {
+    scheduleByName.set(normalizeMilitaryText(s.name), s);
+    if (s.shortCode) {
+      scheduleByName.set(normalizeMilitaryText(s.shortCode), s);
+    }
+  }
+
+  const updates: MirrorScheduleCellUpdate[] = [];
+  const seenKeys = new Set<string>();
+
+  for (let r = 1; r < mirrorTab.rows.length; r += 1) {
+    const row = mirrorTab.rows[r] ?? [];
+    const col0 = String(row[0]?.value ?? row[0]?.formattedText ?? '').trim();
+    if (!col0) continue;
+    // Stop at FÉRIAS section at bottom of mirror tab
+    if (normalizeMilitaryText(col0) === 'FERIAS') break;
+
+    const isoDate =
+      serialToIsoDate(row[0]?.value, undefined, row[0]?.formattedText ?? col0) ??
+      parseDateStringToIso(col0);
+    if (!isoDate) continue;
+
+    const schedNameRaw = String(row[2]?.value ?? row[2]?.formattedText ?? '').trim();
+    const tipoRaw = String(row[3]?.value ?? row[3]?.formattedText ?? '').trim();
+    const funcRaw = String(row[4]?.value ?? row[4]?.formattedText ?? '').trim();
+    const scheduledRaw = String(row[5]?.value ?? row[5]?.formattedText ?? '').trim();
+    const swapRaw = String(row[6]?.value ?? row[6]?.formattedText ?? '').trim();
+    const notesRaw = String(row[7]?.value ?? row[7]?.formattedText ?? '').trim();
+
+    if (!schedNameRaw || !funcRaw || !scheduledRaw) continue;
+
+    const schedule = scheduleByName.get(normalizeMilitaryText(schedNameRaw));
+    if (!schedule) continue;
+
+    const normFunc = normalizeMilitaryText(funcRaw);
+    const col = schedule.columns.find((c) => normalizeMilitaryText(c.label) === normFunc);
+    if (!col) continue;
+
+    const desiredValue = swapRaw ? `${scheduledRaw} (TROCA: ${swapRaw})` : scheduledRaw;
+    const existingEntries = entriesBySchedule[schedule.id] ?? [];
+    const existingEntry = existingEntries.find((e) => e.date === isoDate);
+    const currentValue = (existingEntry?.assignments[col.id] ?? '').trim();
+
+    if (normalizeMilitaryText(currentValue) === normalizeMilitaryText(desiredValue)) {
+      continue;
+    }
+
+    const dedupKey = `${schedule.id}|${isoDate}|${col.id}`;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+
+    const normTipo = normalizeMilitaryText(tipoRaw);
+    const isRedScale = normTipo.startsWith('VERMELHA')
+      ? true
+      : normTipo.startsWith('PRETA')
+      ? false
+      : undefined;
+    const holidayMatch = tipoRaw.match(/\(([^)]+)\)/);
+    const holidayLabel = holidayMatch ? holidayMatch[1].trim() : undefined;
+
+    updates.push({
+      scheduleId: schedule.id,
+      scheduleName: schedule.name,
+      date: isoDate,
+      colId: col.id,
+      colLabel: col.label,
+      newValue: desiredValue,
+      isRedScale,
+      holidayLabel,
+      notes: notesRaw || undefined,
+    });
+  }
+
+  return updates;
+}
+
+/** Parses a local or Drive-downloaded `.xlsx` ArrayBuffer for Nov & Dec 2026 generic SV, folgas, and black-cell vacations */
+export async function parseNovDec2026FromExcelBuffer(
+  buffer: ArrayBuffer,
+  fileName: string,
+  personnel: PersonnelProfile[]
+): Promise<SpreadsheetNovDecImportPreview> {
+  const parsedTabs = await parseExcelBufferToTabs(buffer);
+  return analyzeParsedTabs(fileName, 'xlsx', parsedTabs, personnel, {
+    windowStart: IMPORT_WINDOW_START,
+    windowEnd: IMPORT_WINDOW_END,
+  });
+}
+
+/**
+ * Fetches the linked workbook (`1jBjur4nCx9KN-SzaXZiL3c6CRZ00po_7`) directly from Google Drive / Sheets
+ * and extracts strictly November & December 2026 generic SV dates, baseline folgas, and black-shaded Férias
+ * for ALL rank & Adjunto tabs in the workbook (leaving specific service tables untouched).
+ */
+export async function importNovDec2026FromLinkedSpreadsheet(
+  accessToken: string,
+  personnel: PersonnelProfile[]
+): Promise<SpreadsheetNovDecImportPreview> {
+  const fileMeta = await fetchDriveFileMeta(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
+
+  if (fileMeta.mimeType !== GOOGLE_SHEET_MIME) {
+    const buffer = await downloadDriveExcelBuffer(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
+    return await parseNovDec2026FromExcelBuffer(buffer, fileMeta.name, personnel);
+  }
+
+  const parsedTabs = await fetchGoogleSheetAsParsedTabs(accessToken);
+  return analyzeParsedTabs(fileMeta.name, 'google_sheet', parsedTabs, personnel, {
+    windowStart: IMPORT_WINDOW_START,
+    windowEnd: IMPORT_WINDOW_END,
+  });
+}
+
+/**
+ * Pulls live updates from the linked Google Drive / Sheets workbook (`1jBjur4nCx9KN-SzaXZiL3c6CRZ00po_7`)
+ * across ALL dates from Nov 2026 onward (including 2027+), extracting generic SV duties, baseline folgas,
+ * black-shaded Férias across all rank & Adjunto tabs, and optional edits from `Escalas SIEB`.
+ */
+export async function pullUpdatesFromLinkedSpreadsheet(
+  accessToken: string,
+  personnel: PersonnelProfile[],
+  schedules: ScheduleModel[],
+  entriesBySchedule: Record<string, ScheduleEntry[]>,
+  options?: { windowStart?: string; includeMirrorSchedules?: boolean }
+): Promise<LinkedSpreadsheetPullResult> {
+  const fileMeta = await fetchDriveFileMeta(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken);
+  const fileFormat: 'xlsx' | 'google_sheet' =
+    fileMeta.mimeType === GOOGLE_SHEET_MIME ? 'google_sheet' : 'xlsx';
+
+  const parsedTabs =
+    fileFormat === 'xlsx'
+      ? await parseExcelBufferToTabs(
+          await downloadDriveExcelBuffer(BACKUP_SCHEDULE_SPREADSHEET_ID, accessToken)
+        )
+      : await fetchGoogleSheetAsParsedTabs(accessToken);
+
+  const analysis = analyzeParsedTabs(fileMeta.name, fileFormat, parsedTabs, personnel, {
+    windowStart: options?.windowStart ?? IMPORT_WINDOW_START,
+    windowEnd: undefined,
+  });
+
+  const mirrorUpdates = options?.includeMirrorSchedules
+    ? parseMirrorSheetScheduleUpdates(parsedTabs, schedules, entriesBySchedule)
+    : [];
+
+  return {
+    revisionKey: buildRevisionKey(fileMeta),
+    modifiedTime: fileMeta.modifiedTime ?? '',
+    fileName: fileMeta.name,
+    fileFormat,
+    analysis,
+    mirrorUpdates,
+  };
 }

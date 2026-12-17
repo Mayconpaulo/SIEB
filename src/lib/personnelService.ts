@@ -134,9 +134,9 @@ export function sanitizeImportedDutyDates(raw: unknown): string[] {
         unique.add(clean);
       }
     }
-    if (unique.size >= 120) break;
   }
-  return Array.from(unique).sort();
+  const sorted = Array.from(unique).sort();
+  return sorted.length > 120 ? sorted.slice(-120) : sorted;
 }
 
 /**
@@ -978,18 +978,193 @@ export async function updatePersonnelBlockedPeriods(
   }
 }
 
+export interface SpreadsheetPersonnelDiffUpdate {
+  person: PersonnelProfile;
+  blockedPeriods?: BlockedPeriod[];
+  folgaSeedDate?: string;
+  importedDutyDates?: string[];
+}
+
+export interface PulledSpreadsheetDiffSummary {
+  updates: SpreadsheetPersonnelDiffUpdate[];
+  soldiersChanged: number;
+  dutiesAdded: number;
+  dutiesRemoved: number;
+  vacationsUpdated: number;
+  folgasUpdated: number;
+}
+
+function areStringArraysEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function areBlockedPeriodListsEqual(a: BlockedPeriod[], b: BlockedPeriod[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].startDate !== b[i].startDate ||
+      a[i].endDate !== b[i].endDate ||
+      a[i].scope !== b[i].scope ||
+      (a[i].type ?? 'blocked') !== (b[i].type ?? 'blocked') ||
+      a[i].reason !== b[i].reason
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Computes the minimal set of Firestore personnel updates needed to mirror edits made
+ * directly in the linked Google Drive / Sheets workbook (generic SV dates, black-cell Férias,
+ * and baseline folga seed dates) while preserving explicit SIEB schedule duties and non-vacation blocks.
+ */
+export function computePulledSpreadsheetPersonnelDiffs(
+  personnel: PersonnelProfile[],
+  analysis: {
+    duties: { date: string; person: PersonnelProfile }[];
+    vacations: { person: PersonnelProfile; periods: BlockedPeriod[] }[];
+    folgaBaselines: { person: PersonnelProfile; computedFolgaSeedDate: string }[];
+    scannedDatesByPersonId?: Record<string, string[]>;
+  },
+  entriesBySchedule: Record<string, ScheduleEntry[]>
+): PulledSpreadsheetDiffSummary {
+  const scannedMap = analysis.scannedDatesByPersonId ?? {};
+  const personById = new Map(personnel.map((p) => [p.id, p]));
+
+  // Map dates where each soldier already has an explicit named duty in SIEB schedules
+  const explicitScheduleDatesByPerson = new Map<string, Set<string>>();
+  for (const entries of Object.values(entriesBySchedule)) {
+    for (const entry of entries) {
+      for (const rawVal of Object.values(entry.assignments)) {
+        const strVal = String(rawVal ?? '').trim();
+        if (!strVal) continue;
+        const mention = extractMilitaryMentionsFromCell(strVal);
+        if (!mention.effective) continue;
+        const matched = findMatchingPersonnel(mention.effective, personnel);
+        if (!matched) continue;
+        let set = explicitScheduleDatesByPerson.get(matched.id);
+        if (!set) {
+          set = new Set<string>();
+          explicitScheduleDatesByPerson.set(matched.id, set);
+        }
+        set.add(entry.date);
+      }
+    }
+  }
+
+  const pulledDutiesByPerson = new Map<string, Set<string>>();
+  for (const d of analysis.duties) {
+    let set = pulledDutiesByPerson.get(d.person.id);
+    if (!set) {
+      set = new Set<string>();
+      pulledDutiesByPerson.set(d.person.id, set);
+    }
+    set.add(d.date);
+  }
+
+  const pulledVacationsByPerson = new Map<string, BlockedPeriod[]>();
+  for (const v of analysis.vacations) {
+    pulledVacationsByPerson.set(v.person.id, v.periods);
+  }
+
+  const pulledFolgaSeedByPerson = new Map<string, string>();
+  for (const fb of analysis.folgaBaselines) {
+    pulledFolgaSeedByPerson.set(fb.person.id, fb.computedFolgaSeedDate);
+  }
+
+  const updates: SpreadsheetPersonnelDiffUpdate[] = [];
+  let dutiesAdded = 0;
+  let dutiesRemoved = 0;
+  let vacationsUpdated = 0;
+  let folgasUpdated = 0;
+
+  for (const [personId, scannedDates] of Object.entries(scannedMap)) {
+    const person = personById.get(personId);
+    if (!person || scannedDates.length === 0) continue;
+
+    const scannedSet = new Set(scannedDates);
+    const minScanned = scannedDates[0];
+    const maxScanned = scannedDates[scannedDates.length - 1];
+    const explicitDates = explicitScheduleDatesByPerson.get(personId);
+
+    // 1. Diff importedDutyDates (additions & removals inside scanned dates, preserving outside dates)
+    const prevDuties = sanitizeImportedDutyDates(person.importedDutyDates);
+    const prevDutySet = new Set(prevDuties);
+    const keptOutsideDuties = prevDuties.filter((dt) => !scannedSet.has(dt));
+    const pulledForPerson = Array.from(pulledDutiesByPerson.get(personId) ?? []).filter(
+      (dt) => !explicitDates?.has(dt)
+    );
+    const nextDuties = sanitizeImportedDutyDates([...keptOutsideDuties, ...pulledForPerson]);
+    const dutiesChanged = !areStringArraysEqual(prevDuties, nextDuties);
+
+    if (dutiesChanged) {
+      const nextDutySet = new Set(nextDuties);
+      for (const dt of nextDuties) {
+        if (!prevDutySet.has(dt)) dutiesAdded += 1;
+      }
+      for (const dt of prevDuties) {
+        if (!nextDutySet.has(dt)) dutiesRemoved += 1;
+      }
+    }
+
+    // 2. Diff vacation blockedPeriods overlapping [minScanned, maxScanned] (preserve non-vacation & outside vacations)
+    const prevBlocks = sanitizeBlockedPeriods(person.blockedPeriods);
+    const keptBlocks = prevBlocks.filter((bp) => {
+      const isVac =
+        bp.type === 'vacation' ||
+        /ferias/i.test(bp.reason.normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
+      if (!isVac) return true;
+      // Preserve vacations completely outside the scanned range of the spreadsheet
+      return bp.endDate < minScanned || bp.startDate > maxScanned;
+    });
+    const pulledVacs = pulledVacationsByPerson.get(personId) ?? [];
+    const nextBlocks = sanitizeBlockedPeriods([...keptBlocks, ...pulledVacs]);
+    const blocksChanged = !areBlockedPeriodListsEqual(prevBlocks, nextBlocks);
+    if (blocksChanged) {
+      vacationsUpdated += 1;
+    }
+
+    // 3. Diff baseline folgaSeedDate
+    const prevSeed = sanitizeFolgaSeedDate(person.folgaSeedDate);
+    const pulledSeed = sanitizeFolgaSeedDate(pulledFolgaSeedByPerson.get(personId));
+    const seedChanged = Boolean(pulledSeed && pulledSeed !== prevSeed);
+    if (seedChanged) {
+      folgasUpdated += 1;
+    }
+
+    if (dutiesChanged || blocksChanged || seedChanged) {
+      updates.push({
+        person,
+        ...(blocksChanged ? { blockedPeriods: nextBlocks } : {}),
+        ...(seedChanged && pulledSeed ? { folgaSeedDate: pulledSeed } : {}),
+        ...(dutiesChanged ? { importedDutyDates: nextDuties } : {}),
+      });
+    }
+  }
+
+  return {
+    updates,
+    soldiersChanged: updates.length,
+    dutiesAdded,
+    dutiesRemoved,
+    vacationsUpdated,
+    folgasUpdated,
+  };
+}
+
 /**
  * Batch-applies imported generic SV dates, vacation periods (black cells), and folga baseline seed dates from
  * the linked Google Drive/Sheets workbook into Firestore `personnel` documents in safe 350-op chunks.
  */
 export async function batchApplySpreadsheetPersonnelData(
   adminToken: string,
-  updates: {
-    person: PersonnelProfile;
-    blockedPeriods?: BlockedPeriod[];
-    folgaSeedDate?: string;
-    importedDutyDates?: string[];
-  }[]
+  updates: SpreadsheetPersonnelDiffUpdate[],
+  auditOptions?: { summary?: string; details?: string }
 ): Promise<number> {
   await verifyServerAdminToken(adminToken);
   if (updates.length === 0) return 0;
@@ -1051,16 +1226,18 @@ export async function batchApplySpreadsheetPersonnelData(
       }
 
       if (start + CHUNK >= updates.length) {
+        const summaryText =
+          auditOptions?.summary ??
+          `Planilha de folga (Nov/Dez 2026) atualizada para ${updatedCount} militar(es)`;
+        const detailsText =
+          auditOptions?.details ??
+          'Dias de serviço (SV genérico), contagem inicial de folga e períodos de férias em preto sincronizados sem alterar tabelas específicas de serviço.';
         batch.set(doc(db, 'audit_logs', createDocId('log')), {
           action: 'import_personnel',
           scheduleId: 'planilha-vinculada',
           scheduleName: 'Planilha de Folga',
-          summary: `Planilha de folga (Nov/Dez 2026) atualizada para ${updatedCount} militar(es)`.slice(
-            0,
-            BLUEPRINT_LIMITS.MAX_SUMMARY_LEN
-          ),
-          details:
-            'Dias de serviço (SV genérico), contagem inicial de folga e períodos de férias em preto sincronizados sem alterar tabelas específicas de serviço.',
+          summary: summaryText.slice(0, BLUEPRINT_LIMITS.MAX_SUMMARY_LEN),
+          details: detailsText.slice(0, BLUEPRINT_LIMITS.MAX_DETAILS_LEN),
           actorLabel: 'Administrador',
           createdAt: serverTimestamp(),
         });

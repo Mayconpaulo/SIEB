@@ -62,7 +62,9 @@ import {
 import {
   BACKUP_MIRROR_SHEET_TITLE,
   BACKUP_SPREADSHEET_URL,
+  checkLinkedSpreadsheetRevision,
   GoogleSheetsAuthError,
+  pullUpdatesFromLinkedSpreadsheet,
   syncScheduleChangesToGoogleSheets,
 } from '../lib/googleSheetsService';
 import { MONTH_NAMES_PT_FULL } from '../lib/guesDocumentParser';
@@ -90,6 +92,8 @@ import {
   VIEW_VARIANTS,
 } from '../lib/motion';
 import {
+  batchApplySpreadsheetPersonnelData,
+  computePulledSpreadsheetPersonnelDiffs,
   countPendingBattalionSync,
   createPersonnelProfile,
   saveCalendarDayOverride,
@@ -336,10 +340,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     onConfirm: () => Promise<void>;
   } | null>(null);
 
-  // Google Sheets live-backup OAuth state (strictly in-memory)
+  // Google Sheets bidirectional live-sync OAuth state (strictly in-memory)
   const [googleAccessToken, setGoogleTokenState] = useState<string | null>(null);
   const [connectingGoogleSheets, setConnectingGoogleSheets] = useState(false);
   const [syncGoogleSheetsOnSave, setSyncGoogleSheetsOnSave] = useState(true);
+  const [pullingFromGoogleSheets, setPullingFromGoogleSheets] = useState(false);
+  const lastSyncedSheetRevisionRef = useRef<string | null>(null);
+  const isPullingFromSheetsRef = useRef(false);
+  const isWritingToSheetsRef = useRef(false);
+  const lastRevisionCheckMsRef = useRef(0);
 
   // Duty Swap / Substitution editor modal
   const [editingSwapCell, setEditingSwapCell] = useState<{
@@ -972,7 +981,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         type: 'success',
         text: `Férias de ${formatPersonnelDisplay(person)} atualizadas no sistema.${
           googleAccessToken
-            ? ' Use "Sincronizar tudo agora" para pintar os dias em preto na planilha vinculada.'
+            ? ' Use "Enviar para planilha" para pintar os dias em preto na planilha vinculada.'
             : ''
         }`,
       });
@@ -1033,6 +1042,296 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const sheetsPullContextRef = useRef({
+    adminToken,
+    personnel,
+    schedules,
+    entriesBySchedule,
+    selectedScheduleId: selectedSchedule?.id ?? '',
+    hasUnsavedDrafts: modifiedDatesSet.size > 0,
+    isBusy: Boolean(busyMessage),
+    isCloudSynced,
+    personnelLoaded,
+  });
+  sheetsPullContextRef.current = {
+    adminToken,
+    personnel,
+    schedules,
+    entriesBySchedule,
+    selectedScheduleId: selectedSchedule?.id ?? '',
+    hasUnsavedDrafts: modifiedDatesSet.size > 0,
+    isBusy: Boolean(busyMessage),
+    isCloudSynced,
+    personnelLoaded,
+  };
+
+  const runPullFromLinkedSpreadsheet = async (options: {
+    token: string;
+    force?: boolean;
+    silentIfNoChanges?: boolean;
+    includeMirrorSchedules?: boolean;
+  }) => {
+    const {
+      token,
+      force = false,
+      silentIfNoChanges = true,
+      includeMirrorSchedules = false,
+    } = options;
+    const ctx = sheetsPullContextRef.current;
+
+    if (!ctx.isCloudSynced || !ctx.personnelLoaded) return;
+    if (isPullingFromSheetsRef.current || isWritingToSheetsRef.current) return;
+    if (!force && ctx.isBusy) return;
+
+    isPullingFromSheetsRef.current = true;
+    lastRevisionCheckMsRef.current = Date.now();
+    if (force) {
+      setPullingFromGoogleSheets(true);
+      setFeedback(null);
+    }
+
+    try {
+      // Lightweight ~200-byte Drive revision check before downloading/parsing the workbook
+      if (!force) {
+        const rev = await checkLinkedSpreadsheetRevision(token);
+        if (
+          lastSyncedSheetRevisionRef.current !== null &&
+          rev.revisionKey === lastSyncedSheetRevisionRef.current
+        ) {
+          return;
+        }
+      }
+
+      setPullingFromGoogleSheets(true);
+
+      const pulled = await pullUpdatesFromLinkedSpreadsheet(
+        token,
+        ctx.personnel,
+        ctx.schedules,
+        ctx.entriesBySchedule,
+        { includeMirrorSchedules }
+      );
+
+      // Re-check latest context after async download
+      const latestCtx = sheetsPullContextRef.current;
+      if (isWritingToSheetsRef.current) {
+        return;
+      }
+
+      const diff = computePulledSpreadsheetPersonnelDiffs(
+        latestCtx.personnel,
+        pulled.analysis,
+        latestCtx.entriesBySchedule
+      );
+
+      let updatedPersonnelCount = 0;
+      if (diff.updates.length > 0) {
+        const changeParts: string[] = [];
+        if (diff.dutiesAdded > 0) changeParts.push(`+${diff.dutiesAdded} SV`);
+        if (diff.dutiesRemoved > 0) changeParts.push(`-${diff.dutiesRemoved} SV`);
+        if (diff.vacationsUpdated > 0) changeParts.push(`${diff.vacationsUpdated} férias`);
+        if (diff.folgasUpdated > 0) changeParts.push(`${diff.folgasUpdated} folga(s)`);
+
+        updatedPersonnelCount = await batchApplySpreadsheetPersonnelData(
+          latestCtx.adminToken,
+          diff.updates,
+          {
+            summary: `Sincronização da planilha vinculada: ${diff.soldiersChanged} militar(es) atualizados`,
+            details:
+              changeParts.length > 0
+                ? `Alterações puxadas da planilha (${pulled.fileName}): ${changeParts.join(', ')}.`
+                : `Dados de folga, SV e férias sincronizados da planilha (${pulled.fileName}).`,
+          }
+        );
+      }
+
+      // Optionally apply edits made directly in the `Escalas SIEB` mirror tab (skipping schedules with unsaved local drafts)
+      let updatedScheduleCellsCount = 0;
+      if (includeMirrorSchedules && pulled.mirrorUpdates.length > 0) {
+        const byScheduleId = new Map<string, typeof pulled.mirrorUpdates>();
+        for (const mu of pulled.mirrorUpdates) {
+          if (latestCtx.hasUnsavedDrafts && mu.scheduleId === latestCtx.selectedScheduleId) {
+            continue;
+          }
+          const list = byScheduleId.get(mu.scheduleId) ?? [];
+          list.push(mu);
+          byScheduleId.set(mu.scheduleId, list);
+        }
+
+        for (const [schedId, cellUpdates] of byScheduleId.entries()) {
+          const schedule = latestCtx.schedules.find((s) => s.id === schedId);
+          if (!schedule) continue;
+
+          const existingByDate = new Map(
+            (latestCtx.entriesBySchedule[schedId] ?? []).map((e) => [e.date, e])
+          );
+          const modifiedEntriesByDate = new Map<string, ScheduleEntry>();
+
+          for (const cu of cellUpdates) {
+            let entry = modifiedEntriesByDate.get(cu.date);
+            if (!entry) {
+              const orig = existingByDate.get(cu.date);
+              if (orig) {
+                entry = {
+                  ...orig,
+                  assignments: { ...orig.assignments },
+                };
+              } else {
+                const dow = getDayOfWeekPt(cu.date);
+                const emptyAssignments: Record<string, string> = {};
+                for (const col of schedule.columns) emptyAssignments[col.id] = '';
+                entry = {
+                  scheduleId: schedule.id,
+                  date: cu.date,
+                  dayOfWeek: dow,
+                  isRedScale: cu.isRedScale ?? (dow === 'Sáb' || dow === 'Dom'),
+                  holidayLabel: cu.holidayLabel ?? '',
+                  assignments: emptyAssignments,
+                  notes: cu.notes ?? '',
+                };
+              }
+              modifiedEntriesByDate.set(cu.date, entry);
+            }
+
+            entry.assignments[cu.colId] = cu.newValue;
+            if (cu.notes !== undefined && cu.notes !== entry.notes) {
+              entry.notes = cu.notes;
+            }
+            updatedScheduleCellsCount += 1;
+          }
+
+          const entriesToSave = Array.from(modifiedEntriesByDate.values());
+          if (entriesToSave.length > 0) {
+            await saveEntriesBatch(
+              latestCtx.adminToken,
+              schedule,
+              entriesToSave,
+              [],
+              'update_entries',
+              `Sincronização da aba ${BACKUP_MIRROR_SHEET_TITLE}: ${cellUpdates.length} célula(s) em ${entriesToSave.length} data(s)`,
+              cellUpdates
+                .slice(0, 6)
+                .map((u) => `${formatShortDatePt(u.date)} [${u.colLabel}]: ${u.newValue}`)
+                .join(' | ')
+            );
+          }
+        }
+      }
+
+      lastSyncedSheetRevisionRef.current = pulled.revisionKey;
+
+      const totalChanges = updatedPersonnelCount + updatedScheduleCellsCount;
+      if (totalChanges > 0) {
+        const parts: string[] = [];
+        if (updatedPersonnelCount > 0) {
+          const detailBits: string[] = [];
+          if (diff.dutiesAdded > 0) detailBits.push(`+${diff.dutiesAdded} SV`);
+          if (diff.dutiesRemoved > 0) detailBits.push(`-${diff.dutiesRemoved} SV`);
+          if (diff.vacationsUpdated > 0) detailBits.push(`${diff.vacationsUpdated} férias`);
+          if (diff.folgasUpdated > 0) detailBits.push(`${diff.folgasUpdated} folga(s)`);
+          parts.push(
+            `${updatedPersonnelCount} militar(es) atualizado(s)${
+              detailBits.length > 0 ? ` (${detailBits.join(', ')})` : ''
+            }`
+          );
+        }
+        if (updatedScheduleCellsCount > 0) {
+          parts.push(`${updatedScheduleCellsCount} célula(s) da aba ${BACKUP_MIRROR_SHEET_TITLE}`);
+        }
+        setFeedback({
+          type: 'success',
+          text: `Alterações da planilha sincronizadas no aplicativo: ${parts.join(' e ')}.`,
+        });
+      } else if (!silentIfNoChanges) {
+        setFeedback({
+          type: 'success',
+          text: 'Planilha verificada: o aplicativo já está atualizado com todos os dados da planilha.',
+        });
+      }
+    } catch (err) {
+      if (err instanceof GoogleSheetsAuthError) {
+        setGoogleAccessToken(null);
+        lastSyncedSheetRevisionRef.current = null;
+        if (force) {
+          setFeedback({
+            type: 'error',
+            text: 'Permissão do Google Drive / Planilhas expirada. Clique em "Conectar Google Planilhas" para reconectar.',
+          });
+        }
+      } else if (force) {
+        handleActionError(err);
+      }
+    } finally {
+      isPullingFromSheetsRef.current = false;
+      setPullingFromGoogleSheets(false);
+    }
+  };
+
+  // Automatic background sync: Spreadsheet -> App (on connect, on tab focus, and every 25s)
+  useEffect(() => {
+    if (!googleAccessToken) {
+      lastSyncedSheetRevisionRef.current = null;
+      return;
+    }
+    if (!personnelLoaded || !isCloudSynced) return;
+
+    let cancelled = false;
+
+    // 1. Immediate pull on connect (Folga/SV/Férias tabs across all dates from Nov 2026 onward)
+    void runPullFromLinkedSpreadsheet({
+      token: googleAccessToken,
+      force: false,
+      silentIfNoChanges: true,
+      includeMirrorSchedules: false,
+    });
+
+    // 2. Lightweight periodic revision poll every 25 seconds
+    const intervalId = window.setInterval(() => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      void runPullFromLinkedSpreadsheet({
+        token: googleAccessToken,
+        force: false,
+        silentIfNoChanges: true,
+        includeMirrorSchedules: true,
+      });
+    }, 25_000);
+
+    // 3. Instant check when returning to this browser tab (throttled to 5s)
+    const handleReturnFocus = () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      if (Date.now() - lastRevisionCheckMsRef.current < 5_000) return;
+      void runPullFromLinkedSpreadsheet({
+        token: googleAccessToken,
+        force: false,
+        silentIfNoChanges: true,
+        includeMirrorSchedules: true,
+      });
+    };
+
+    window.addEventListener('focus', handleReturnFocus);
+    document.addEventListener('visibilitychange', handleReturnFocus);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleReturnFocus);
+      document.removeEventListener('visibilitychange', handleReturnFocus);
+    };
+  }, [googleAccessToken, personnelLoaded, isCloudSynced]);
+
+  const handleManualPullFromGoogleSheets = () => {
+    if (!googleAccessToken) {
+      void handleConnectGoogleSheets();
+      return;
+    }
+    void runPullFromLinkedSpreadsheet({
+      token: googleAccessToken,
+      force: true,
+      silentIfNoChanges: false,
+      includeMirrorSchedules: true,
+    });
+  };
+
   const handleConnectGoogleSheets = async (options?: {
     rethrow?: boolean;
     forceConsent?: boolean;
@@ -1046,7 +1345,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (token) {
         setFeedback({
           type: 'success',
-          text: 'Google Drive / Planilhas conectado. Alterações publicadas e férias (células em preto) serão espelhadas diretamente na planilha vinculada.',
+          text: 'Google Drive / Planilhas conectado com sincronização automática nos dois sentidos (App ↔ Planilha).',
         });
         return token;
       }
@@ -1082,12 +1381,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       variant: 'primary',
       busyLabel: 'Sincronizando escalas e férias com a planilha vinculada...',
       onConfirm: async () => {
+        isWritingToSheetsRef.current = true;
         try {
           const result = await syncScheduleChangesToGoogleSheets(googleAccessToken, {
             schedules,
             entriesBySchedule: liveEntriesBySchedule,
             personnel,
           });
+          if (result.revisionKey) {
+            lastSyncedSheetRevisionRef.current = result.revisionKey;
+          }
           setFeedback({
             type: 'success',
             text: `Planilha atualizada: ${result.updatedFolgaCells} célula(s) de SV/folga gravadas${
@@ -1103,6 +1406,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         } catch (err) {
           if (err instanceof GoogleSheetsAuthError) {
             setGoogleAccessToken(null);
+            lastSyncedSheetRevisionRef.current = null;
             setFeedback({
               type: 'error',
               text: 'Permissão do Google Drive / Planilhas expirada. Clique em "Conectar Google Planilhas" para reconectar.',
@@ -1110,6 +1414,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             return;
           }
           throw err;
+        } finally {
+          isWritingToSheetsRef.current = false;
         }
       },
     });
@@ -1210,6 +1516,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       let sheetsStatusNote = '';
       if (syncGoogleSheetsOnSave && googleAccessToken) {
         setBusyMessage('Espelhando alterações na planilha do Google Sheets...');
+        isWritingToSheetsRef.current = true;
         try {
           const nextEntriesBySchedule: Record<string, ScheduleEntry[]> = {
             ...entriesBySchedule,
@@ -1222,6 +1529,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             targetDates: Array.from(modifiedDatesSet),
             removedCellValuesByDate,
           });
+          if (syncRes.revisionKey) {
+            lastSyncedSheetRevisionRef.current = syncRes.revisionKey;
+          }
           sheetsStatusNote = ` Planilha vinculada atualizada (${syncRes.updatedFolgaCells} célula(s) de SV/folga${
             syncRes.vacationCellsPainted > 0
               ? ` + ${syncRes.vacationCellsPainted} dia(s) de férias em preto`
@@ -1230,12 +1540,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         } catch (sheetsErr) {
           if (sheetsErr instanceof GoogleSheetsAuthError) {
             setGoogleAccessToken(null);
+            lastSyncedSheetRevisionRef.current = null;
             sheetsStatusNote =
               ' Aviso: sessão do Google expirou; reconecte para sincronizar a planilha.';
           } else {
             sheetsStatusNote =
               ' Aviso: alterações salvas no site, mas houve falha ao atualizar a planilha vinculada.';
           }
+        } finally {
+          isWritingToSheetsRef.current = false;
         }
       }
 
@@ -1860,7 +2173,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
-            {/* Google Sheets Live Backup Strip */}
+            {/* Google Sheets Bidirectional Live Sync Strip */}
             <div className="btl-panel px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
                 <FileSpreadsheet
@@ -1870,7 +2183,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 />
                 <span className="font-semibold text-[#F1F5F3]">
                   {googleAccessToken
-                    ? 'Planilha vinculada conectada (alterações e férias sincronizam direto)'
+                    ? 'Sincronização automática ativa (App ↔ Planilha)'
                     : 'Planilha vinculada (SV, Folgas e Férias)'}
                 </span>
                 <a
@@ -1895,15 +2208,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <span>Importar Nov/Dez 2026</span>
                 </button>
                 {googleAccessToken ? (
-                  <button
-                    type="button"
-                    disabled={Boolean(busyMessage)}
-                    onClick={handleRequestFullGoogleSheetsSync}
-                    className="btl-btn btl-btn-secondary min-h-[36px] px-3 py-1.5 text-xs"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5 text-[#8CC4A7]" />
-                    <span>Sincronizar tudo agora</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={Boolean(busyMessage) || pullingFromGoogleSheets}
+                      onClick={handleManualPullFromGoogleSheets}
+                      className="btl-btn btl-btn-secondary min-h-[36px] px-3 py-1.5 text-xs"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 text-[#DFBE78] ${
+                          pullingFromGoogleSheets ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <span>
+                        {pullingFromGoogleSheets ? 'Atualizando...' : 'Puxar da planilha'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(busyMessage) || pullingFromGoogleSheets}
+                      onClick={handleRequestFullGoogleSheetsSync}
+                      className="btl-btn btl-btn-secondary min-h-[36px] px-3 py-1.5 text-xs"
+                    >
+                      <CloudUpload className="w-3.5 h-3.5 text-[#8CC4A7]" />
+                      <span>Enviar para planilha</span>
+                    </button>
+                  </>
                 ) : (
                   <button
                     type="button"
